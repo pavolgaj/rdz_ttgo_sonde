@@ -6,19 +6,16 @@
 #include <inttypes.h>
 #include <Arduino.h>
 
-// Board type (config option "board"). The numbers are stored in config.txt: never change them,
-// add new boards at the end.
 typedef enum BoardTypes {
-   BOARD_AUTO = 0,            // use the autodetected board
-   BOARD_OTHER = 1,           // no board specific setup (PMU, M5 display); never autodetected
-   BOARD_TTGO_LORA_2 = 2,     // TTGO LORA32 v2.1_1.6
-   BOARD_TTGOv1_HELTEC = 3,   // TTGO v1, Heltec v1/v2
-   BOARD_TBEAM_0_7 = 4,
-   BOARD_TBEAM_1_X = 5,       // T-Beam 1.0, 1.1 (AXP192), 1.2 (AXP2101)
-   BOARD_M5_CORE_GRAY = 6,
-   BOARD_M5_CORE2 = 7,
-   BOARD_CYD_E32R28T = 8,
-   BOARD_MAX = BOARD_CYD_E32R28T
+   BOARD_TBEAM_0_7,
+   BOARD_TBEAM_1_0,
+   BOARD_TBEAM_1_1,
+   BOARD_TBEAM_1_2,
+   BOARD_TTGO_LORA_2,
+   BOARD_TTGOv1_HELTEC,
+   BOARD_M5_CORE_GRAY,
+   BOARD_M5_CORE2,
+   BOARD_UNKNOWN
 } BoardTypes;
 
 
@@ -113,9 +110,8 @@ typedef struct st_sondedata {
 	float dir; 			// 0..360
 	uint8_t sats;			// number of sats
         uint8_t validPos;   // bit pattern for validity of above 7 fields; 0x80: position is old
-	// decoded GPS time (UTC seconds). msec is the fractional second, used for RS41.
+	// decoded GPS time
 	uint32_t time;
-	uint16_t msec;
 	uint32_t frame;
 	uint32_t vframe;		// vframe==frame if frame is unique/continous, otherweise vframe is derived from gps time
 	bool validTime;
@@ -147,7 +143,6 @@ typedef struct st_sondeinfo {
 	uint32_t rxStart;    		// millis() timestamp of continuous rx start
 	uint32_t norxStart;		// millis() timestamp of continuous no rx start
 	uint32_t viewStart;		// millis() timestamp of viewinf this sonde with current display
-	uint32_t lastRx;		// millis() of last RX_OK / RX_ERROR / RX_NOPOS (0 = never)
 	int8_t lastState;		// -1: disabled; 0: norx; 1: rx
 
 	// Third part: decoded data. Clear if reception of a new sonde has started
@@ -265,16 +260,13 @@ struct st_sdcard {
 	int clk;
 	int sync;
 	int name;
-	int speed;	/* SPI speed in Hz (0 = library default), e.g. 4000000, 8000000, 16000000 */
 };
 
-/* 0=off, 1=last_rx.csv only, 2=last_rx + lt_<ser>.csv light tracks on LittleFS */
-struct st_hist {
-	int mode;
-};
+// to be extended
+enum { TYPE_TTGO, TYPE_M5_CORE2, TYPE_M5_CORE };
 
 typedef struct st_rdzconfig {
-	int board;			// board type (BoardTypes), 0=autodetect
+	int type;			// autodetected type, TTGO or M5_CORE2
 	// hardware configuration
 	int button_pin;			// PIN port number menu button (+128 for touch mode)
 	int button2_pin;		// PIN port number menu button (+128 for touch mode)
@@ -302,7 +294,7 @@ typedef struct st_rdzconfig {
 	double rxlat;
 	double rxlon;
 	double rxalt;
-	int wifi;				// connect to known Wi-Fi 0=skip
+	int wifi;				// connect to known WLAN 0=skip
         uint16_t b2mute;			// mute LED/Buzzer for x minutes, 0=0ff
 	int screenfile;
 	int8_t display[30];			// list of display mode (0:scanner, 1:default, 2,... additional modes)
@@ -340,7 +332,6 @@ typedef struct st_rdzconfig {
 	struct st_sondehub sondehub;
 	struct st_cm cm;
 	struct st_sdcard sd;
-	struct st_hist hist;
 	struct st_ss ss;
 } RDZConfig;
 
@@ -359,8 +350,15 @@ extern const int N_CONFIG;
 
 #define MAXSONDE 50
 
+extern int fingerprintValue[];
+extern const char *fingerprintText[];
+
+enum BoardTypes;
+
 class Sonde
 {
+private:
+	void setDefaultConfig(BoardTypes bt);
 public:
 	RDZConfig config;
 	int fingerprint = 0;
@@ -371,10 +369,6 @@ public:
 	// moved to heap, saving space in .bss
 	//SondeInfo sondeList[MAXSONDE+1];
 	SondeInfo *sondeList;
-	// decoder.json: force full snapshot after QRG reload
-	uint32_t listReloadMs;
-	// decoder.json: millis of last channel/view hop (scan/decode UI)
-	uint32_t lastViewChangeMs;
 	// helper function for type string
 	static SondeType realType(SondeInfo *si);
 
@@ -388,7 +382,6 @@ public:
 	void nextConfig();
 	void nextRxSonde();
 	void nextRxFreq(int addkhz);
-	void markViewChange();
 
 	/* new interface */
 	void setup();

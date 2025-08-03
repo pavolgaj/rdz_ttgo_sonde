@@ -8,7 +8,6 @@
 #define TAG "conn-sondeseeker"
 #include "logger.h"
 #include "../core.h"
-#include "netmgr.h"
 
 extern const char *sondeTypeStrSH[];
 extern WiFiUDP udp;
@@ -27,7 +26,7 @@ void ConnSondeseeker::updateSonde(SondeInfo *si) {
     if (!sonde.config.ss.active)
         return;
 
-    if (netmgr.status() != NetStatus::Ap && netmgr.status() != NetStatus::Uplink)
+    if (wifi_state != WIFI_APMODE && wifi_state != WIFI_CONNECTED)
         return;
 
     char buf[1024];
@@ -51,7 +50,7 @@ void ConnSondeseeker::updateQRG(int sondeIndex) {
     if (!sonde.config.ss.active)
         return;
 
-    if (netmgr.status() != NetStatus::Ap && netmgr.status() != NetStatus::Uplink)
+    if (wifi_state != WIFI_APMODE && wifi_state != WIFI_CONNECTED)
         return;
 
     SondeInfo *si = &sonde.sondeList[sondeIndex];
