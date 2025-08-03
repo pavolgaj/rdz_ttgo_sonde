@@ -43,8 +43,8 @@ public:
 	///* Called whenever frequency changes (QRG details are in sondeList[nextSonde] */
 	//virtual void updateQRG( int nextSonde ) = 0;
 
-	/* Called whenever frequency changes (QRG details are in sondeList[nextSonde] */
-	virtual void updateQRG( int nextSonde );
+	///* Called whenever frequency changes (QRG details are in sondeList[nextSonde] */
+	//virtual void updateQRG( int nextSonde );
 
 	/* Called to retrieve status (used for Info in about tab) */
 	virtual String getStatus() = 0;
