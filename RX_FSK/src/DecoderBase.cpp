@@ -1,50 +1,41 @@
 
 #include "DecoderBase.h"
-#include "SX1278FSK.h"
+#include "Radio.h"
 #include "Sonde.h"
+#include "logger.h"
 
-#define DECODERBASE_DEBUG 0
-
-#if DECODERBASE_DEBUG
-#define DBG(x) x
-#else
-#define DBG(x)
-#endif
-
+#define TAG "DecoderBase"
 
 int DecoderBase::setup(decoderSetupCfg &setupcfg, uint16_t agcbw, uint16_t rxbw) {
-        if(sx1278.setFSK()!=0) {
-                DBG(Serial.println("Setting FSK mode FAILED"));
+        if(radio.setFSK()!=0) {
+                LOG_W(TAG, "Setting FSK mode FAILED\n");
                 return 1;
         }
-        if(sx1278.setBitrate(setupcfg.bitrate)!=0) {
-                DBG(Serial.println("Setting bitrate FAILED"));
+        if(radio.setBitrate(setupcfg.bitrate)!=0) {
+                LOG_W(TAG, "Setting bitrate FAILED\n");
                 return 1;
         }
-#if DECODERBASE_DEBUG
-        float br = sx1278.getBitrate();
-        Serial.print("Exact bitrate is ");
-        Serial.println(br);
-#endif
-        if(sx1278.setAFCBandwidth(agcbw)!=0) {
-                DBG(Serial.printf("Setting AFC bandwidth %d Hz FAILED", agcbw));
+        float br = radio.getBitrate();
+        LOG_D(TAG, "Exact bitrate is %f\n", br);
+        if(radio.setAFCBandwidth(agcbw)!=0) {
+                LOG_W(TAG, "Setting AFC bandwidth %d Hz FAILED\n", agcbw);
                 return 1;
         }
-        if(sx1278.setRxBandwidth(rxbw)!=0) {
-                DBG(Serial.printf("Setting RX bandwidth to %d Hz FAILED", rxbw));
+        if(radio.setRxBandwidth(rxbw)!=0) {
+                LOG_W(TAG, "Setting RX bandwidth to %d Hz FAILED\n", rxbw);
                 return 1;
         }
 
-        if(sx1278.setRxConf(setupcfg.rx_cfg)!=0) {
-                DBG(Serial.println("Setting RX Config FAILED"));
+        if(radio.setRxConf(setupcfg.rx_cfg)!=0) {
+                LOG_W(TAG, "Setting RX Config FAILED\n");
                 return 1;
         }
-        if(sx1278.setSyncConf(setupcfg.sync_cfg, setupcfg.sync_len, setupcfg.sync_data)!=0) {
-                DBG(Serial.println("Setting SYNC Config FAILED"));
+        if(radio.setSyncConf(setupcfg.sync_cfg, setupcfg.sync_len, setupcfg.sync_data)!=0) {
+                LOG_W(TAG, "Setting SYNC Config FAILED\n");
                 return 1;
         }
-        if(sx1278.setPreambleDetect(setupcfg.preamble_cfg)!=0) {
-                DBG(Serial.println("Setting PreambleDetect FAILED"));
+        if(radio.setPreambleDetect(setupcfg.preamble_cfg)!=0) {
+                LOG_W(TAG, "Setting PreambleDetect FAILED\n");
                 return 1;
         }
 	return 0;

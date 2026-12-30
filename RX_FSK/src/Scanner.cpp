@@ -1,8 +1,12 @@
+#define TAG "Scanner"
+#include "logger.h"
+
 #include "Scanner.h"
 #include <inttypes.h>
 #include <U8x8lib.h>
+#include "esp_heap_caps.h"
 
-#include "SX1278FSK.h"
+#include "Radio.h"
 #include "Sonde.h"
 #include "Display.h"
 #include "src/conn-mqtt.h"
@@ -47,11 +51,17 @@ struct scancfg &scanconfig = scanTFT;
 // max of 120 and 210 (ceil(210/8)*8)) -- now ceil(300/8)*8
 //#define MAXDISP 216
 //#define MAXDISP 304
-#define MAXDISP 488
+#define MAXDISP SPECTRUM_MAX_BINS
 
-int scanresult[MAXN];
 int scandisp[MAXDISP];
 double peakf=0;
+
+int spectrumLen = 0;
+float spectrumStartMHz = 0;
+float spectrumStepMHz = 0;
+float spectrumPeakMHz = 0;
+int spectrumPeakRssi = 0;
+int spectrumPlotMax = 128;
 
 //#define PLOT_MIN -250
 #define PLOT_MIN (sonde.config.noisefloor*2)
@@ -103,20 +113,19 @@ void Scanner::plotResult()
   	}
 	uint8_t row[scanconfig.PLOT_H8*8];
 	if(ISTFT) {
-		Arduino_GFX *gfx = static_cast<ILI9225Display *>(disp.rdis)->tft;
         	for(int i=0; i<scanconfig.PLOT_W; i++) {
 			// Draw spectrum using optimized TFT function from Arduino_GFX
 			uint16_t value = scanconfig.VSCALE * PLOT_SCALE(scandisp[i]);
 			uint16_t barpos = scanconfig.PLOT_H8 * 8 - value;
 			// blue line from top to value
-			gfx->drawFastVLine(i, 8*yofs, barpos, BLUE);
-			gfx->drawFastVLine(i, 8*yofs+barpos, value, GREEN);
+			disp.rdis->drawFastVLine(i, 8*yofs, barpos, BLUE);
+			disp.rdis->drawFastVLine(i, 8*yofs+barpos, value, GREEN);
 
 			// draw tick marks if needed
 			if( (i%scanconfig.TICK1)==0 ) { 
-				gfx->drawFastVLine(i, 8*yofs, 3, GREEN);
+				disp.rdis->drawFastVLine(i, 8*yofs, 3, GREEN);
 			} else if( (i%scanconfig.TICK2)==0 ) {
-				gfx->drawFastVLine(i, 8*yofs, 1, GREEN);
+				disp.rdis->drawFastVLine(i, 8*yofs, 1, GREEN);
 			}
 		}
         } else {
@@ -156,65 +165,63 @@ void Scanner::scan()
 	} else {
 		scanconfig = scan934x;
 	}
+	int nchan = scanconfig.PLOT_W * scanconfig.SMPL_PIX;
+	if (nchan < 1 || nchan > MAXN) {
+		LOG_W(TAG, "scan: bad channel count %d\n", nchan);
+		return;
+	}
+	/* Hop samples are only needed for this sweep. 32-bit IRAM is enough:
+	 * every access is an aligned int load or store. */
+	int *scanresult = (int *)heap_caps_malloc(nchan * sizeof(int), MALLOC_CAP_32BIT);
+	if (!scanresult) {
+		scanresult = (int *)heap_caps_malloc(nchan * sizeof(int), MALLOC_CAP_8BIT);
+	}
+	if (!scanresult) {
+		LOG_E(TAG, "scan: no memory for scanresult\n");
+		return;
+	}
 	// Configure 
  	STARTF = (sonde.config.startfreq * 1000000);
-	sx1278.writeRegister(REG_PLL_HOP, 0x80);   // FastHopOn
-	sx1278.setRxBandwidth((int)(scanconfig.CHANSTEP*1000));
-	double bw = sx1278.getRxBandwidth();
-	Serial.print("RX Bandwith for scan: "); Serial.println(bw);
-	sx1278.writeRegister(REG_RSSI_CONFIG, scanconfig.SMOOTH&0x07);
-	sx1278.setFrequency(STARTF);
-	Serial.print("Start freq = "); Serial.println(STARTF);
-	sx1278.writeRegister(REG_OP_MODE, FSK_RX_MODE);
+	radio.setFrequency(STARTF);
+	radio.scanBegin((float)(scanconfig.CHANSTEP*1000), scanconfig.SMOOTH&0x07);
+	double bw = radio.getRxBandwidth();
 
 	unsigned long start = millis();
-	uint32_t lastfrf= STARTF * (1<<19) / SX127X_CRYSTAL_FREQ;
 	float freq = STARTF;
 	int wait = scanconfig.ADDWAIT + 20 + 1000*(1<<(scanconfig.SMOOTH+1))/4/(0.001*CHANBW);
-	Serial.print("wait time (us) is: "); Serial.println(wait);
+	LOG_I(TAG, "Start freq=%d, rx bandwith=%f, wait time is %d us", STARTF, bw, wait);
 	for(int iter=0; iter<3; iter++) {   // three interations, to catch all RS41 transmissions
 	    delayMicroseconds(20000); yield();
-	    for(int i=0; i<scanconfig.PLOT_W*scanconfig.SMPL_PIX; i++) {
+	    for(int i=0; i<nchan; i++) {
 		freq = STARTF + 1000.0*i*scanconfig.CHANSTEP;
 		//freq = 404000000 + 100*i*scanconfig.CHANSTEP;
-		uint32_t frf = freq * 1.0 * (1<<19) / SX127X_CRYSTAL_FREQ;
-		if( (lastfrf>>16)!=(frf>>16) ) {
-        		sx1278.writeRegister(REG_FRF_MSB, (frf&0xff0000)>>16);
-		}
-		if( ((lastfrf&0x00ff00)>>8) != ((frf&0x00ff00)>>8) ) {
-        		sx1278.writeRegister(REG_FRF_MID, (frf&0x00ff00)>>8);
-		}
-        	sx1278.writeRegister(REG_FRF_LSB, (frf&0x0000ff));
-		lastfrf = frf;
+		radio.scanSetFrequency(freq);
 		// Wait TS_HOP (20us) + TS_RSSI ( 2^(scacconfig.SMOOTH+1) / 4 / CHANBW us)
 		delayMicroseconds(wait);
-		int rssi = -(int)sx1278.readRegister(REG_RSSI_VALUE_FSK);
+		int rssi = radio.scanRSSI();
 		if(iter==0) { scanresult[i] = rssi; } else {
 			if(rssi>scanresult[i]) scanresult[i]=rssi;
 		}
 	    }
 	}
+	radio.scanEnd();
 	yield();
 	unsigned long duration = millis()-start;
-	Serial.print("wait: ");
-	Serial.println(wait);
-	Serial.print("Scan time: ");
-	Serial.println(duration);
-	Serial.print("Final freq: ");
-	Serial.println(freq);
+	LOG_D(TAG, "wait: %d, scan time:%d, final freq: %d", wait, duration, freq);
 	int peakidx=-1;
 	int peakres=-9999;
 	for(int i=0; i<scanconfig.PLOT_W; i+=1) {
 		int r=scanresult[i*scanconfig.SMPL_PIX];
 		if(r>peakres+1) { peakres=r; peakidx=i*scanconfig.SMPL_PIX; }
-		scandisp[i] = r;
+		int sum = r;
 		for(int j=1; j<scanconfig.SMPL_PIX; j++) { 
 			r = scanresult[i*scanconfig.SMPL_PIX+j]; 
-			scandisp[i]+=r;
+			sum += r;
 			if(r>peakres+1) { peakres=r; peakidx=i*scanconfig.SMPL_PIX+j; }
 		}
-		//for(int j=1; j<PIXSAMPL; j++) { if(scanresult[i+j]>scandisp[i/PIXSAMPL]) scandisp[i/PIXSAMPL] = scanresult[i+j]; }
-		Serial.print(scanresult[i]); Serial.print(", ");
+		/* Single write of averaged value so concurrent decoder.json never sees the sum. */
+		scandisp[i] = sum / scanconfig.SMPL_PIX;
+		Serial.print(scandisp[i]); Serial.print(", ");
 	}
 	peakidx--;
 	double newpeakf = STARTF + scanconfig.CHANSTEP*1000.0*peakidx;
@@ -222,15 +229,18 @@ void Scanner::scan()
 	else if (newpeakf < peakf) peakf = 0.75*newpeakf + 0.25*peakf;		// averaging on frequency, some bias towards lower...
 	else peakf = 0.25*newpeakf + 0.75*peakf;
 	Serial.println("\n");
-	for(int i=0; i<scanconfig.PLOT_W; i++) { 
-		scandisp[i]/=scanconfig.SMPL_PIX;
-                Serial.print(scandisp[i]); Serial.print(", ");
-	}
-	Serial.println("\n");
-	Serial.printf("Peak: %f rssi %d\n", peakf, peakres);
+	LOG_D(TAG, "Peak: %f rssi %d", peakf, peakres);
+	spectrumLen = scanconfig.PLOT_W;
+	spectrumStartMHz = (float)(STARTF * 1e-6);
+	spectrumStepMHz = (float)(scanconfig.CHANSTEP * scanconfig.SMPL_PIX / 1000.0);
+	spectrumPeakMHz = (float)(peakf * 1e-6);
+	spectrumPeakRssi = peakres;
+	spectrumPlotMax = (scanconfig.PLOT_H8 * 8) / scanconfig.VSCALE;
+	if (spectrumPlotMax < 1) spectrumPlotMax = 1;
 #if FEATURE_MQTT
 	connMQTT.publishPeak(peakf, peakres);
 #endif
+	heap_caps_free(scanresult);
 }
 
 Scanner scanner = Scanner();

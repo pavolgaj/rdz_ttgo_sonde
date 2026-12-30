@@ -11,8 +11,7 @@
 
 #include "conn.h"
 
-//#include "FS.h"
-#include "SD.h"
+#include <stdio.h>
 
 class ConnSDCard : public Conn
 {
@@ -40,7 +39,7 @@ public:
 	String getName();
 
 private:
-	File file;
+	FILE *datafile = nullptr;
 	uint8_t initok = 0;
 	uint16_t wcount = 0;
 

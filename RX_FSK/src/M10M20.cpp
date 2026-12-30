@@ -2,18 +2,19 @@
 /* M10 and M20 decoder functions */
 
 #include "M10M20.h"
-#include "SX1278FSK.h"
+#include "Radio.h"
 #include "rsc.h"
 #include "Sonde.h"
 
-#define M10M20_DEBUG 1
+#define TAG "M10M20"
+#include "logger.h"
 
-#if M10M20_DEBUG
-#define M10M20_DBG(x) x
-#else
-#define M10M20_DBG(x)
+// Set to 1 to hex-dump every FIFO byte from the receive() window that follows
+// a successful 4.8 kbit/s AFC preamble detect in setup(). Host serial should
+// preferably be fast (e.g. 460800+) to avoid WDT while dumping ~1.3 kB.
+#ifndef M10M20_DUMP_RAW_AFTER_4K8
+#define M10M20_DUMP_RAW_AFTER_4K8 0
 #endif
-
 
 static byte data1[512];
 static byte *dataptr=data1;
@@ -24,6 +25,33 @@ static int rxp=0;
 static int haveNewFrame = 0;
 //static int lastFrame = 0;
 static int headerDetected = 0;
+
+#if M10M20_DUMP_RAW_AFTER_4K8
+// 9600 bit/s * 1.1 s ≈ 1320 bytes; keep a little headroom.
+static constexpr int M10M20_RAW_DUMP_MAX = 1400;
+static uint8_t s_rawDump[M10M20_RAW_DUMP_MAX];
+static int s_rawDumpLen = 0;
+static bool s_dumpRawPending = false;
+
+static void m10m20DumpRawFifo(const uint8_t *buf, int len, unsigned long elapsed_ms)
+{
+	LOG_I(TAG, "M10M20 4k8-AFC raw dump: %d bytes over %lu ms (bitrate=9600 after AFC)\n",
+	      len, elapsed_ms);
+	char line[3 * 32 + 8];
+	for (int i = 0; i < len; i += 32) {
+		int n = len - i;
+		if (n > 32) n = 32;
+		int p = 0;
+		p += snprintf(line + p, sizeof(line) - p, "%04X:", i);
+		for (int j = 0; j < n && p < (int)sizeof(line) - 4; j++) {
+			p += snprintf(line + p, sizeof(line) - p, " %02X", buf[i + j]);
+		}
+		LOG_I(TAG, "%s\n", line);
+		yield();
+	}
+	LOG_I(TAG, "M10M20 4k8-AFC raw dump END\n");
+}
+#endif
 
 
 decoderSetupCfg m10m20SetupCfg = {
@@ -39,66 +67,73 @@ decoderSetupCfg m10m20SetupCfg = {
 
 int M10M20::setup(float frequency, int /*type*/) 
 {
-	M10M20_DBG(Serial.println("Setup sx1278 for M10/M20 sonde"));;
-	if(sx1278.ON()!=0) {
-		M10M20_DBG(Serial.println("Setting SX1278 power on FAILED"));
+	LOG_D(TAG, "Setup sx1278 for M10/M20 sonde\n");
+	// Keep chip RSSI smoothing default; longer averaging can hurt M10/M20 AFC handoff.
+	if(radio.ON(false)!=0) {
+		LOG_W(TAG, "Setting SX1278 power on FAILED\n");
 		return 1;
 	}
 	// setFSK: switches to FSK standby mode
-	if(sx1278.setFSK()!=0) {
-		M10M20_DBG(Serial.println("Setting FSK mode FAILED"));
+	if(radio.setFSK()!=0) {
+		LOG_W(TAG, "Setting FSK mode FAILED\n");
 		return 1;
 	}
-        Serial.print("M10/M20: setting RX frequency to ");
-        Serial.println(frequency);
-        int res = sx1278.setFrequency(frequency);
-	// Test: maybe fix issue after spectrum display?
-	sx1278.writeRegister(REG_PLL_HOP, 0);
+        LOG_D(TAG, "M10/M20: setting RX frequency to %f\n", frequency);
+        int res = radio.setFrequency(frequency);
 
-        if(sx1278.setAFCBandwidth(sonde.config.m10m20.agcbw)!=0) {
-                M10M20_DBG(Serial.printf("Setting AFC bandwidth %d Hz FAILED", sonde.config.m10m20.agcbw));
+        if(radio.setAFCBandwidth(sonde.config.m10m20.agcbw)!=0) {
+                LOG_W(TAG, "Setting AFC bandwidth %d Hz FAILED\n", sonde.config.m10m20.agcbw);
                 return 1;
         }
-        if(sx1278.setRxBandwidth(sonde.config.m10m20.rxbw)!=0) {
-                M10M20_DBG(Serial.printf("Setting RX bandwidth to %d Hz FAILED", sonde.config.m10m20.rxbw));
+        if(radio.setRxBandwidth(sonde.config.m10m20.rxbw)!=0) {
+                LOG_W(TAG, "Setting RX bandwidth to %d Hz FAILED\n", sonde.config.m10m20.rxbw);
                 return 1;
         }
 
 /// TODO: Maybe do this conditionally? -- maybe skip if afc if agcbw set to 0 or -1? 
 //// Step 1: Tentative AFC mode
-        sx1278.clearIRQFlags();
+        radio.clearIRQFlags();
         // preamble detector + AFC + AGC on
         // wait for preamble interrupt within 2sec
-        sx1278.setBitrate(4800);
+        radio.setBitrate(4800);
         // DetectorOn=1, Preamble detector size 01, preamble tol 0x0A (10)
-        sx1278.setPreambleDetect(0x80 | 0x20 | 0x0A);
-        // Manual start RX, Enable Auto-AFC, Auto-AGC, RX Trigger (AGC+AFC)by preamble
-        sx1278.setRxConf(0x20 | 0x10 | 0x08 | 0x06);
+        radio.setPreambleDetect(0x80 | 0x20 | 0x0A);
+        // Enable Auto-AFC, Auto-AGC, RX Trigger (AGC+AFC)by preamble
+        radio.setRxConf(0x10 | 0x08 | 0x06);
         // Packet config 1: fixed len, no mancecer, no crc, no address filter
         // Packet config 2: packet mode, no home ctrl, no beackn, msb(packetlen)=0)
-        if(sx1278.setPacketConfig(0x08, 0x40)!=0) {
-                M10M20_DBG(Serial.println("Setting Packet config FAILED"));
+        if(radio.setPacketConfig(0x08, 0x40)!=0) {
+                LOG_W(TAG, "Setting Packet config FAILED\n");
                 return 1;
         }
         // enable RX
-        sx1278.setPayloadLength(0);
-        sx1278.writeRegister(REG_OP_MODE, FSK_RX_MODE);
+        radio.setPayloadLength(0);
+        radio.startRX();
         unsigned long t0 = millis();
-        M10M20_DBG(Serial.printf("M10M20::setup() AFC preamble search start at %ld\n",t0));
+        LOG_D(TAG, "M10M20::setup() AFC preamble search start at %ld\n",t0);
         while( millis() - t0 < 1000 ) {
-                uint8_t value = sx1278.readRegister(REG_IRQ_FLAGS1);
-               if(value & 2) {
-                       int32_t afc = sx1278.getAFC();
-                       int16_t rssi = sx1278.getRSSI();
-                       Serial.printf("M10M20::setup: preamble: AFC is %d, RSSI is %.1f\n", afc, rssi/2.0);
+               if(radio.preambleDetected()) {
+                       int32_t afc = radio.getAFC();
+                       int16_t rssi = radio.getRSSI();
+                       LOG_D(TAG, "M10M20::setup: preamble: AFC is %d, RSSI is %.1f\n", afc, rssi/2.0);
                        sonde.sondeList[rxtask.currentSonde].rssi = rssi;
                        sonde.sondeList[rxtask.currentSonde].afc = afc;
+#if M10M20_DUMP_RAW_AFTER_4K8
+                       // Next receive() collects FIFO for ~1.1 s; dump that window.
+                       s_dumpRawPending = true;
+                       s_rawDumpLen = 0;
+                       LOG_I(TAG, "M10M20 4k8 AFC preamble OK — will dump next 1.1s FIFO raw\n");
+#endif
                        break;
                }
                yield();
         }
         if( millis() - t0 >= 1000) {
-               Serial.println("Preamble scan for AFC: TIMEOUT\n");
+               LOG_D(TAG, "Preamble scan for AFC: TIMEOUT\n");
+#if M10M20_DUMP_RAW_AFTER_4K8
+               s_dumpRawPending = false;
+               s_rawDumpLen = 0;
+#endif
                return 1; // no preamble, so we may fail fast....
         }
 
@@ -109,62 +144,59 @@ int M10M20::setup(float frequency, int /*type*/)
 #if 0
 	// Now all done in DecoderBase::setup
 	// FSK standby mode, seems like otherweise baudrate cannot be changed?
-	sx1278.setFSK();
-	if(sx1278.setBitrate(9600)!=0) {
-		M10M20_DBG(Serial.println("Setting bitrate 9600bit/s FAILED"));
+	radio.setFSK();
+	if(radio.setBitrate(9600)!=0) {
+		LOG_W(TAG, "Setting bitrate 9600bit/s FAILED\n");
 		return 1;
 	}
-	M10M20_DBG(Serial.printf("Exact bitrate is %f\n", sx1278.getBitrate()));
+	LOG_D(TAG, "Exact bitrate is %f\n", radio.getBitrate());
 	// Probably not necessary, as this was set before
-        if(sx1278.setAFCBandwidth(sonde.config.m10m20.agcbw)!=0) {
-                M10M20_DBG(Serial.printf("Setting AFC bandwidth %d Hz FAILED", sonde.config.m10m20.agcbw));
+        if(radio.setAFCBandwidth(sonde.config.m10m20.agcbw)!=0) {
+                LOG_W(TAG, "Setting AFC bandwidth %d Hz FAILED\n", sonde.config.m10m20.agcbw);
                 return 1;
         }
-        if(sx1278.setRxBandwidth(sonde.config.m10m20.rxbw)!=0) {
-                M10M20_DBG(Serial.printf("Setting RX bandwidth to %d Hz FAILED", sonde.config.m10m20.rxbw));
+        if(radio.setRxBandwidth(sonde.config.m10m20.rxbw)!=0) {
+                LOG_W(TAG, "Setting RX bandwidth to %d Hz FAILED\n", sonde.config.m10m20.rxbw);
                 return 1;
         }
 
 	///// Enable auto-AFC, auto-AGC, RX Trigger by preamble
-	//if(sx1278.setRxConf(0x1E)!=0) {
+	//if(radio.setRxConf(0x1E)!=0) {
 	// Disable auto-AFC, auto-AGC, RX Trigger by preamble
-	if(sx1278.setRxConf(0x00)!=0) {
-		M10M20_DBG(Serial.println("Setting RX Config FAILED"));
+	if(radio.setRxConf(0x00)!=0) {
+		LOG_W(TAG, "Setting RX Config FAILED\n");
 		return 1;
 	}
 	// version 1, working with continuous RX
 	const char *SYNC="\x66\x66";
-	if(sx1278.setSyncConf(0x70, 1, (const uint8_t *)SYNC)!=0) {
-		M10M20_DBG(Serial.println("Setting SYNC Config FAILED"));
+	if(radio.setSyncConf(0x70, 1, (const uint8_t *)SYNC)!=0) {
+		LOG_W(TAG, "Setting SYNC Config FAILED\n");
 		return 1;
 	}
         // Preamble detection off (+ size 1 byte, maximum tolerance; should not matter for "off"?)
-        if(sx1278.setPreambleDetect(0x00 | 0x00 | 0x1F)!=0) {
-		M10M20_DBG(Serial.println("Setting PreambleDetect FAILED"));
+        if(radio.setPreambleDetect(0x00 | 0x00 | 0x1F)!=0) {
+		LOG_W(TAG, "Setting PreambleDetect FAILED\n");
 		return 1;
 	}
 #endif
 
 	// Packet config 1: fixed len, no mancecer, no crc, no address filter
 	// Packet config 2: packet mode, no home ctrl, no beackn, msb(packetlen)=0)
-	if(sx1278.setPacketConfig(0x08, 0x40)!=0) {
-		M10M20_DBG(Serial.println("Setting Packet config FAILED"));
+	if(radio.setPacketConfig(0x08, 0x40)!=0) {
+		LOG_W(TAG, "Setting Packet config FAILED\n");
 		return 1;
 	}
 
         // enable RX
-        sx1278.setPayloadLength(0);  // infinite for now...
-        sx1278.setRxConf(0x20);
-	uint16_t afc = sx1278.getRawAFC();
-        sx1278.writeRegister(REG_OP_MODE, FSK_RX_MODE);
-	delay(50);
-	sx1278.setRawAFC(afc);
-	delay(50);
-        Serial.printf("after RX_MODE: AFC is %d\n", sx1278.getAFC());
+        radio.setPayloadLength(0);  // infinite for now...
+	uint16_t afc = radio.getRawAFC();
+        radio.startRX();
+	delay(5);
+	radio.setRawAFC(afc);
+	//delay(50);
+        LOG_D(TAG, "after RX_MODE: AFC is %d\n", radio.getAFC());
 
-#if M10M20_DEBUG
-	M10M20_DBG(Serial.println("Setting SX1278 config for M10 finished\n"); Serial.println());
-#endif
+	LOG_D(TAG, "Setting SX1278 config for M10 finished\n");
         return res;
 }
 
@@ -180,13 +212,14 @@ M10M20::M10M20() {
 
 void M10M20::printRaw(uint8_t *data, int len)
 {
-	char buf[3];
+	char buf[3*M10_FRAMELEN+1];
 	int i;
+	if(len > M10_FRAMELEN) len = M10_FRAMELEN;
 	for(i=0; i<len; i++) {
-		snprintf(buf, 3, "%02X ", data[i]);
-		Serial.print(buf);
+		snprintf(buf+3*i, 4, "%02X ", data[i]);
 	}
-	Serial.println();
+	buf[3*len] = 0;
+	LOG_D(TAG, "%s\n", buf);
 }
 
 static uint16_t update_checkM10M20(int c, uint8_t b) {
@@ -295,12 +328,11 @@ int M10M20::decodeframeM10(uint8_t *data) {
 			else { fixcnt[i]=0; fixbytes[i]=data[i]; }
 		}
 	}
-	Serial.println(crcok?"CRC OK":"CRC NOT OK");
-	Serial.printf(" repair: %d/%d\n", repl, repairstep);
+	LOG_D(TAG, "%s, repair: %d/%d\n", crcok?"CRC OK":"CRC NOT OK", repl, repairstep);
 	if(!crcok) return 2;
 
 	if(data[1]==0x9F && data[2]==0x20) {
-		Serial.println("Decoding...");
+		LOG_D(TAG, "Decoding...\n");
 		//SondeInfo *si = sonde.si();
 		SondeData *si = &(sonde.si()->d);
 		// Set type info to M10
@@ -337,7 +369,7 @@ int M10M20::decodeframeM10(uint8_t *data) {
 		ids[11] = 0;
 		strncpy(si->ser, ids, 12);
 		si->validID = true;
-		Serial.printf("ID is %s [%02x %02x %d]\n", ids, data[95], data[93], id);
+		LOG_D(TAG, "ID is %s [%02x %02x %d]\n", ids, data[95], data[93], id);
 		// ID printed on sonde is ...-.-abbbb, with a=id>>13, bbbb=id&0x1fff in decimal
 		// position data
 		si->lat = getint32(data+14) * DEGMUL;
@@ -396,7 +428,7 @@ int M10M20::decodeframeM10(uint8_t *data) {
 		if(rh>100.0) rh=100.0;
 		si->relativeHumidity = rh;
 		}
-		Serial.printf("hum: %.2f  batt: %.2f\n", si->relativeHumidity, si->batteryVoltage);
+		LOG_D(TAG, "hum: %.2f  batt: %.2f\n", si->relativeHumidity, si->batteryVoltage);
 
  		uint32_t gpstime = getint32(data+10);
                 uint16_t gpsweek = getint16(data+32);
@@ -411,7 +443,7 @@ int M10M20::decodeframeM10(uint8_t *data) {
 		si->vframe = si->time - 315964800 + 18;
                 si->validTime = true;
 	} else {
-		Serial.printf("data is %02x %02x %02x\n", data[0], data[1], data[2]);
+		LOG_D(TAG, "data is %02x %02x %02x\n", data[0], data[1], data[2]);
 		return 0;
 	}
 	return 1;
@@ -446,12 +478,10 @@ void M10M20::processM10data(uint8_t dt)
 				//isM20 = false;
 				headerDetected = 1;
 #if 1
-                                int rssi=sx1278.getRSSI();
-                                int fei=sx1278.getFEI();
-                                int afc=sx1278.getAFC();
-                                Serial.print("SYNC!!! Test: RSSI="); Serial.print(rssi);
-                                Serial.print(" FEI="); Serial.print(fei);
-                                Serial.print(" AFC="); Serial.println(afc);
+                                int rssi=radio.getRSSI();
+                                int fei=radio.getFEI();
+                                int afc=radio.getAFC();
+                                LOG_D(TAG, "SYNC!!! Test: RSSI=%d FEI=%d AFC=%d\n", rssi, fei, afc);
                                 sonde.si()->rssi = rssi;
                                 sonde.si()->afc = afc;
 #endif
@@ -488,43 +518,75 @@ void M10M20::processM10data(uint8_t dt)
 
 int M10M20::receive() {
 	unsigned long t0 = millis();
-	Serial.printf("M10M20::receive() start at %ld\n",t0);
+	LOG_D(TAG, "M10M20::receive() start at %ld\n",t0);
+	unsigned long testFirst = 0, testLast = 0;	// TEST: time of first/last byte
+	int testBytes = 0;			// TEST
+#if M10M20_DUMP_RAW_AFTER_4K8
+	const bool dumpThisRx = s_dumpRawPending;
+	const unsigned long t_dump0 = t0;
+	if (dumpThisRx) {
+		s_rawDumpLen = 0;
+	}
+#endif
+	int retval = RX_TIMEOUT;
    	while( millis() - t0 < 1100 ) {
-		uint8_t value = sx1278.readRegister(REG_IRQ_FLAGS2);
-		if ( bitRead(value, 7) ) {
-			Serial.println("FIFO full");
+		uint8_t status = radio.fifoStatus();
+		if ( status & FIFO_FULL ) {
+			LOG_D(TAG, "FIFO full\n");
       		}
-      		if ( bitRead(value, 4) ) {
-        		Serial.println("FIFO overflow");
+      		if ( status & FIFO_OVERRUN ) {
+        		LOG_W(TAG, "FIFO overflow\n");
       		}
-      		if ( bitRead(value, 2) == 1 ) {
-        		Serial.println("FIFO: ready()");
-        		sx1278.clearIRQFlags();
+      		if ( status & FIFO_PAYLOAD_READY ) {
+        		LOG_D(TAG, "FIFO: ready()\n");
+        		radio.clearIRQFlags();
       		}
-		if(bitRead(value, 6) == 0) { // while FIFO not empty
-      			byte data = sx1278.readRegister(REG_FIFO);
+		if(!(status & FIFO_EMPTY)) { // while FIFO not empty
+      			byte data = radio.readFifoByte();
+			testLast = millis();	// TEST
+			if (testBytes++ == 0) testFirst = testLast;	// TEST
+#if M10M20_DUMP_RAW_AFTER_4K8
+			if (dumpThisRx && s_rawDumpLen < M10M20_RAW_DUMP_MAX) {
+				s_rawDump[s_rawDumpLen++] = data;
+			}
+#endif
 			//Serial.printf("%02x:",data);
       			processM10data(data);
-      			value = sx1278.readRegister(REG_IRQ_FLAGS2);
+      			status = radio.fifoStatus();
     		} else {
 			if(headerDetected) {
 				t0 = millis(); // restart timer... don't time out if header detected...
 				headerDetected = 0;
 			}
     			if(haveNewFrame) {
-				Serial.printf("M10M20::receive(): new frame complete after %ldms\n", millis()-t0);
-				printRaw(dataptr, M10_FRAMELEN);
-				int retval = haveNewFrame==1 ? RX_OK: RX_ERROR;
+				//printRaw(dataptr, M10_FRAMELEN);
+				LOG_D(TAG, "M10M20::receive(): new frame complete after %ldms\n", millis()-t0);
+				retval = haveNewFrame==1 ? RX_OK: RX_ERROR;
 				haveNewFrame = 0;
-				return retval;
+				break;
 			}
 			delay(2);
     		}
     	}
-                       int32_t afc = sx1278.getAFC();
-                       int16_t rssi = sx1278.getRSSI();
-                       Serial.printf("receive: AFC is %d, RSSI is %.1f\n", afc, rssi/2.0);
-	Serial.printf("M10M20::receive() timed out\n");
+	// TEST: actual bit rate of the data from the radio, from first to last byte
+	// (not the whole window: data may start late if the signal does)
+	unsigned long testMs = testLast - testFirst;
+	LOG_I(TAG, "TEST: %d bytes in %lu ms = %lu bit/s, result %d\n",
+	      testBytes, testMs, testMs ? (testBytes - 1) * 8000UL / testMs : 0, retval);
+#if M10M20_DUMP_RAW_AFTER_4K8
+	if (dumpThisRx) {
+		m10m20DumpRawFifo(s_rawDump, s_rawDumpLen, millis() - t_dump0);
+		s_dumpRawPending = false;
+		s_rawDumpLen = 0;
+	}
+#endif
+	if (retval != RX_TIMEOUT) {
+		return retval;
+	}
+                       int32_t afc = radio.getAFC();
+                       int16_t rssi = radio.getRSSI();
+                       LOG_D(TAG, "receive: AFC is %d, RSSI is %.1f\n", afc, rssi/2.0);
+	LOG_D(TAG, "M10M20::receive() timed out\n");
     	return RX_TIMEOUT; // TODO RX_OK;
 }
 
@@ -574,11 +636,11 @@ int M10M20::decodeframeM20(uint8_t *data) {
 			else { fixcnt[i]=0; fixbytes[i]=data[i]; }
 		}
 	}
-	Serial.println(crcok?"CRC OK":"CRC NOT OK");
-        Serial.printf(" repair: %d/%d\n", repl, repairstep);
+	LOG_D(TAG, "%s\n", crcok?"CRC OK":"CRC NOT OK");
+        LOG_D(TAG, " repair: %d/%d\n", repl, repairstep);
         if(!crcok) return 2;
 
-	Serial.println("Decoding...");
+	LOG_D(TAG, "Decoding...\n");
 	// Its a M20
 	memcpy(si->typestr, "M20 ", 5);
 	si->subtype = 2;  // subtype 2: M20
@@ -623,11 +685,23 @@ int M10M20::decodeframeM20(uint8_t *data) {
 	// ID printed on sonde is ...-.-abbbb, with a=id>>13, bbbb=id&0x1fff in decimal
 	// position data
 	// 0x1C  4 byte
-	si->lat = getint32(data+28) * 1e-6;
+	float lat = getint32(data+28) * 1e-6;
 	//0x20  4 byte
-	si->lon = getint32(data+32) * 1e-6;
+	float lon = getint32(data+32) * 1e-6;
 	//0x08  3 byte
-	si->alt = getint24(data+8) * VMUL_M20;
+	float alt = getint24(data+8) * VMUL_M20;
+	// Power-off / garbage frames can pass CRC with nonsense coords — reject like CRC fail.
+	// Lon uses signed degrees (-180..180 inclusive).
+	if (lat < -90.f || lat > 90.f ||
+	    lon < -180.f || lon > 180.f ||
+	    alt < 0.f || alt > 50000.f) {
+		LOG_W(TAG, "M20 pos implausible: lat=%.6f lon=%.6f alt=%.1f — ignore\n",
+		      lat, lon, alt);
+		return 2;
+	}
+	si->lat = lat;
+	si->lon = lon;
+	si->alt = alt;
 	//0x0B  2 byte
 	//VMUL_M20 specific
 	float ve = getint16(data+11)*VMUL_M20;

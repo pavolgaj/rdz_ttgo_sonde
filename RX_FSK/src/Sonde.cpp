@@ -7,6 +7,7 @@
 #include "src/logger.h"
 
 #include "Sonde.h"
+#include "Startup.h"
 #include "RS41.h"
 #if FEATURE_RS92
 #include "RS92.h"
@@ -14,9 +15,9 @@
 #include "DFM.h"
 #include "M10M20.h"
 #include "MP3H.h"
-#include "SX1278FSK.h"
+#include "Radio.h"
 #include "Display.h"
-#include <Wire.h>
+#include "Keyboard.h"
 #include "conn-mqtt.h"
 #include "conn-sondeseeker.h"
 
@@ -32,33 +33,11 @@ const char *sondeTypeStr[NSondeTypes] = { "DFM ", "RS41", "RS92", "Mxx ", "M10 "
 const char *sondeTypeLongStr[NSondeTypes] = { "DFM (all)", "RS41", "RS92", "M10/M20", "M10 ", "M20 ", "MP3-H1" };
 const char sondeTypeChar[NSondeTypes] = { 'D', '4', 'R', 'M', 'M', '2', '3' };
 const char *manufacturer_string[]={"Graw", "Vaisala", "Vaisala", "Meteomodem", "Meteomodem", "Meteomodem", "Meteo-Radiy"};
-// tiny library printf does not support $ parameters, so remove....
-// for now, only urls with the right order of parameters are supported, this maybe will change in the future again.
-//const char *DEFEPH="gssc.esa.int/gnss/data/daily/%1$04d/brdc/brdc%2$03d0.%3$02dn.gz";
-const char *DEFEPH="gssc.esa.int/cddis/gnss/data/daily/%04d/brdc/brdc%03d0.%02dn.gz";
-
-int fingerprintValue[]={ 17, 31, 64, 4, 55, 48, 23, 128+23, 119, 128+119, 95, 79, 91, -1 };
-const char *fingerprintText[]={
-  "TTGO T-Beam (new version 1.0),  I2C not working after powerup, assuming 0.9\" OLED@21,22",
-  "TTGO LORA32 v2.1_1.6 (0.9\" OLED@21,22)",
-  "TTGO LORA v1.0 (0.9\" OLED@4,15)",
-  "Heltec v1/v2 (0.9\"OLED@4,15)",
-  "TTGO T-Beam (V0.7), 0.9\" OLED@21,22",
-  "TTGO T-Beam (V0.7), SPI TFT@4,21,22",
-  "TTGO T-Beam (V1.0), 0.9\" OLED@21,22",
-  "TTGO T-Beam (V1.0), SPI TFT@4,13,14",
-  "TTGO T-Beam (V1.1), 0.9\" OLED@21,22",
-  "TTGO T-Beam (V1.1), SPI TFT@4,13,14",
-  "M5 Core Gray",
-  "M5 Core Gray?",
-  "CYB (USB-C) w/ SPI display + Ra02",
-};
+// ephftp path template: $Y=4-digit year, $D=3-digit day of year, $y=2-digit year (see geteph.cpp eph_fmt_path)
+const char *DEFEPH="gssc.esa.int/cddis/gnss/data/daily/$Y/$D/brdc$D0.$yn.gz";
 
 /* global variables from RX_FSK.ino */
-int getKeyPressEvent(); 
-int handlePMUirq();
 extern uint8_t pmu_irq;
-extern SX1278FSK sx1278;
 
 /* Task model:
  * There is a background task for all SX1278 interaction.
@@ -82,116 +61,12 @@ Sonde::Sonde() {
   	}
 }
 
-void Sonde::setDefaultConfig(BoardTypes board) {
-	switch(board) {
-	case BOARD_M5_CORE_GRAY:
-		LOG_I(TAG, "Autoconfig: M5stack Core Gray board detected\n");
-		config.type = TYPE_M5_CORE;
-		config.button_pin = 39;
-		config.button2_pin = 38;
-		config.button2_axp = 0;
-		config.disptype = 4;  // ILI9342
-		config.oled_sda = 23;
-		config.oled_scl = 18;
-		config.oled_rst = 33;
-		config.tft_rs = 27;
-		config.tft_cs = 14;
-		config.power_pout = 32+128;
-		// gpio32 is backlight of tft
-		config.screenfile = 4;
-		config.gps_rxd = 16;
-		config.gps_txd = -1;  // 17
-		config.sx1278_ss = 5;
-		config.sx1278_miso = 19;
-		config.sx1278_mosi = 23; //MOSI;
-		config.sx1278_sck = 18; // SCK;
-		break;
-	case BOARD_TTGOv1_HELTEC:
-		LOG_I(TAG, "Autoconfig: looks like TTGO v1 / Heltec v1/V2 board\n");
-		config.oled_sda = 4;
-		config.oled_scl = 15;
-		config.oled_rst = 16;
-		config.button_pin = 0;
-		config.button2_pin = T4 + 128;	 // T4 == GPIO13
-		config.power_pout = 21;		   // for Heltec v2
-		config.led_pout = 2;	
-		LOG_W(TAG, "WARNING: v1 boards with 26 MHz crystal are NOT supported any more!\n");
-		// Note: binary image compiled for other boards (40 MHz crystal) will no longer work for v1 board (26 MHz crystal)
-		// -- serial speed is wrong (staring arduino-idf 3.0.4), and WiFi also is partially broken.
-		// So if using that old board, you need to recompile specifically for the 26 MHz.
-		break;
-	case BOARD_CYD_E32R28T:
-	       {
-		SPIClass *hspi = new SPIClass(HSPI);
-		LOG_I(TAG, "Autoconfig: looks like a CYD (new) E32R28T");
-		// SPI.begin(SCK, MISO, MOSI, SS);
-		hspi->begin(14, 12, 13, -1);
-	 	pinMode(2, OUTPUT);
-		digitalWrite(15, 1);  // CS
-		pinMode(15, OUTPUT);
-		char buf[4];
-
-		digitalWrite(2, 0); // cmd/data -> cmd
-                hspi->beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-                digitalWrite(15, 0);  // CS
-                hspi->transfer(0xD3); // cmd query identification (ID4)
-                digitalWrite(2, 1);
-		buf[0]=buf[1]=buf[2]=buf[3]=0;
-                hspi->transfer(buf, 4);
-                digitalWrite(15, 1);
-                hspi->endTransaction();
-		Serial.printf("Device ID4:  %x %x %x\n",  buf[1], buf[2], buf[3]);
-		// ST7789 identifes as 00 00 00
-		// ILI9341 should identify as 00 93 41 but also returns 00 00 00
-		//
-		digitalWrite(2, 0); // cmd/data -> cmd
-  		hspi->beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-		digitalWrite(15, 0);  // CS
-		hspi->transfer(0x04); // cmd query identification (ID1-3)
-		digitalWrite(2, 1);
-		buf[0] = buf[1] = buf[2] = buf[3] = {0};
-		hspi->transfer(buf, 4);
-		digitalWrite(15, 1);
-                hspi->endTransaction();
-                hspi->end();
-		Serial.printf("Device ID: %x %x %x\n", buf[1], buf[2], buf[3]);
-		// my ST7789 identifies as c0 d9 ff
-		// my ILI9341 identifies as 00 00 00
-		
-		config.disptype = buf[2]==0xd9? 5 : 3; // could be 3 or 5, both versions exist...
-		config.oled_sda = 13;
-		config.oled_scl = 14;
-		config.oled_rst = -1;
-		config.tft_rs = 2;
-		config.tft_cs = 15;
-		config.power_pout = 21 + 128;
-		config.gps_rxd = 35;
-		config.gps_txd = -1;
-		config.sx1278_ss = 27;
-		config.sx1278_miso = 19;
-		config.sx1278_mosi= 23;
-		config.sx1278_sck = 18;
-		config.button_pin = 0;
-		config.button2_pin = -1;
-	       }
-	       break;
-	}
-}
-
-
 void Sonde::defaultConfig() {
-	fingerprint = initlevels[4];
-	fingerprint = (fingerprint<<1) | initlevels[12];
-	fingerprint = (fingerprint<<1) | initlevels[16];
-	fingerprint = (fingerprint<<1) | initlevels[17];
-	fingerprint = (fingerprint<<1) | initlevels[21];
-	fingerprint = (fingerprint<<1) | initlevels[22];
-	fingerprint = (fingerprint<<1) | initlevels[23];
-	LOG_I(TAG, "Board fingerprint is %d\n", fingerprint);
-
 	sondeList = (SondeInfo *)malloc((MAXSONDE+1)*sizeof(SondeInfo));
 	// addSonde should initialize everything anyway, so this should not strictly be necessary, but does no harm either
 	memset(sondeList, 0, (MAXSONDE+1)*sizeof(SondeInfo));
+	listReloadMs = 0;
+	lastViewChangeMs = 0;
 	for(int i=0; i<(MAXSONDE+1); i++) {
 		sondeList[i].freq=400;
 		sondeList[i].type=STYPE_RS41;
@@ -202,9 +77,11 @@ void Sonde::defaultConfig() {
 	config.power_pout = -1;
 	config.spectrum=10;
 	config.b2mute = 360;
-	// Try autodetecting board type
-	config.type = TYPE_TTGO;
-  	// Seems like on startup, GPIO4 is 1 on v1 boards, 0 on v2.1 boards?
+	// General hardware defaults. Board specific defaults: see startupBoardDetect()
+	config.button_pin = -1;
+	config.button2_pin = -1;
+	config.oled_sda = 21;
+	config.oled_scl = 22;
 	config.gps_rxd = -1;
 	config.gps_txd = -1;
 	config.batt_adc = -1;
@@ -218,6 +95,9 @@ void Sonde::defaultConfig() {
 	config.sd.miso = -1;
 	config.sd.mosi = -1;
 	config.sd.clk = -1;
+	config.sd.name = 0;
+	config.sd.speed = 4000000;
+	config.hist.mode = 0;
 	config.disptype = 0;
 	config.dispcontrast = -1;
 	config.tft_orient = 1;
@@ -228,140 +108,7 @@ void Sonde::defaultConfig() {
 	// TFT RS and CS not used for LCD, if TFT detected this will be changed below
 	config.tft_rs = -1;
 	config.tft_cs = -1;
-	if(initlevels[16]==0) {
-		// Plain M5 Core Gray sometimes ends up here (without Lora/GPS board attached, or after reboot)
-		// 71 w/o GPS, 79 after reboot via flash utility
-		if(fingerprint == 79 || fingerprint==71)      
-			setDefaultConfig(BOARD_M5_CORE_GRAY);
-		else
-			setDefaultConfig(BOARD_TTGOv1_HELTEC);
-
-	} else {
-		config.oled_sda = 21;
-		config.oled_scl = 22;
-		if(initlevels[17]==0) { // T-Beam or M5Stack Core2?
-			int tbeam=7;
-			if(initlevels[12]==0) {
-				tbeam = 10;
-				LOG_I(TAG, "Autoconfig: looks like T-Beam 1.0 or M5Stack Core2 board\n");
-			} else if ( initlevels[4]==1 && initlevels[12]==1 ) {
-				tbeam = 11;
-				LOG_I(TAG, "Autoconfig: looks like T-Beam 1.1 board\n");
-			}
-			if(tbeam == 10  || tbeam == 11) {  // T-Beam v1.0  or T-Beam v1.1
-				Wire.begin(21, 22);
-#define BM8563_ADDRESS 0x51
-				Wire.beginTransmission(BM8563_ADDRESS);
-				byte err = Wire.endTransmission();
-				if(err) { // try again
-				  delay(400);
-				  Wire.beginTransmission(BM8563_ADDRESS);
-				  err = Wire.endTransmission();
-				}
-				if(err==0) {
-					LOG_I(TAG, "M5stack Core2 board detected\n");
-					config.type = TYPE_M5_CORE2;
-					config.button_pin = 255;
-					config.button2_pin = 255;
-					config.button2_axp = 1;
-					config.disptype = 4;  // ILI9342
-					config.oled_sda = 23;
-					config.oled_scl = 18;
-					config.oled_rst = -1;
-					config.tft_rs = 15;
-					config.tft_cs = 5;
-					config.screenfile = 4;
-					config.gps_rxd = 13;
-					config.gps_txd = -1;  // 14
-					config.sx1278_ss = 33;
-					config.sx1278_miso = 38;
-					config.sx1278_mosi = 23; //MOSI;
-					config.sx1278_sck = 18; // SCK;
-				} else { // some t-beam...
-					config.button_pin = 38;
-					config.button2_pin = 15 + 128; //T4 + 128;  // T4 = GPIO13
-					// Maybe in future use as default only PWR as button2?
-					//config.button2_pin = 255;
-					config.button2_axp = 1;
-					config.gps_rxd = 34;
-					config.gps_txd = 12;
-					// Check for I2C-Display@21,22
-#define SSD1306_ADDRESS 0x3c
-						Wire.beginTransmission(SSD1306_ADDRESS);
-						err = Wire.endTransmission();
-					delay(100);  // otherwise its too fast?!
-						Wire.beginTransmission(SSD1306_ADDRESS);
-						err = Wire.endTransmission();
-					if(err!=0 && fingerprint!=17) {  // hmm. 17 after powerup with oled commected and no i2c answer!?!?
-					fingerprint |= 128;
-					LOG_I(TAG, "T-Beam, no I2C display found, assuming large TFT display\n");
-					// CS=0, RST=14, RS=2, SDA=4, CLK=13
-					config.disptype = 1;
-					config.oled_sda = 4;
-					config.oled_scl = 13;
-					config.oled_rst = 14;
-					config.tft_rs = 2;
-					config.tft_cs = 0;
-					config.spectrum = -1; // no spectrum for now on large display
-					config.screenfile = 2;
-					} else {
-					// OLED display, pins 21,22 ok...
-					config.disptype = 0;
-					LOG_I(TAG, "T_BEAM with I2C OLED display\n");
-					}
-				}
-			} else {
-				LOG_I(TAG, "Autoconfig: looks like T-Beam v0.7 board");
-				config.button_pin = 39;
-				config.button2_pin = T4 + 128;  // T4 == GPIO13
-				config.gps_rxd = 12;
-				// Check if we possibly have a large display
-				if(initlevels[21]==0) {
-					LOG_I(TAG, "Autoconfig: looks like T-Beam v0.7 board with large TFT display");
-					config.disptype = 1;
-					config.oled_sda = 4;
-					config.oled_scl = 21;
-					config.oled_rst = 22;
-					config.tft_rs = 2;
-					config.tft_cs = 0;
-					config.spectrum = -1; // no spectrum for now on large display
-					config.screenfile = 2;
-				}
-			}
-		} else {
-			Serial.println("Looks like a TTGO V2.1_1.6, could also be a M5 Core, or CYD");
-			// M5 core has I2C devices 0x16 0x68 0x75
-			Wire.begin(21, 22);
-#define BMM150 0x10
-			Wire.beginTransmission(BMM150);
-			byte err = Wire.endTransmission();
-			if(err) { // try again
-				 delay(400);
-				 Wire.beginTransmission(BMM150);
-				 err = Wire.endTransmission();
-			}
-			if(err==0) {
-				setDefaultConfig(BOARD_M5_CORE_GRAY);
-			} else {
-				// On CYD (new boards with USB-C, E32R28T&E32N28T)
-				// GPIO4 is pulled high (pull up on audio enable) and GPIO21 is pulled low (polldown on TFT backlight control)
-				if(initlevels[4]==1 && initlevels[21]==0) {
-					setDefaultConfig(BOARD_CYD_E32R28T);
-				} else { 
-					// Likely a TTGO V2.1_1.6
-					// TODO: Maybe find some other default values for touch buttons?
-					config.button_pin = -1;  // not good with SD-Card: 2 + 128;	 // GPIO2 / T2
-					config.button2_pin = -1;  // not good with SD-Card: 14 + 128;   // GPIO14 / T6
-					config.led_pout = 25;
-					config.batt_adc = 35; 
-					config.sd.cs = 13;
-					config.sd.miso = 2;
-					config.sd.mosi = 15;
-			config.sd.clk = 14;
-				}
-			}
-		}
-	}
+	config.board = startupBoardDetect();
 	//
 	config.noisefloor = -125;
 	strcpy(config.call,"NOCALL");
@@ -417,15 +164,15 @@ extern const int N_CONFIG;
 
 void Sonde::checkConfig() {
 	if(config.maxsonde > MAXSONDE) config.maxsonde = MAXSONDE;
+	if(config.hist.mode < 0) config.hist.mode = 0;
+	if(config.hist.mode > 2) config.hist.mode = 2;
 	if(config.sondehub.fiinterval<5) config.sondehub.fiinterval = 5;
 	if(config.sondehub.fimaxdist>700) config.sondehub.fimaxdist = 700;
 	if(config.sondehub.fimaxage>48) config.sondehub.fimaxage = 48;
 	if(config.sondehub.fimaxdist==0) config.sondehub.fimaxdist = 150;
 	if(config.sondehub.fimaxage==0) config.sondehub.fimaxage = 2;
-	// auto upgrade config to new version with format arguments in string
-	if(!strchr(sonde.config.ephftp,'%')) strcpy(sonde.config.ephftp,DEFEPH);
-	// $ not supported for now...
-	if(strchr(sonde.config.ephftp,'$')) strcpy(sonde.config.ephftp,DEFEPH);
+	// legacy ephftp: old-style %04d/%03d/%02d → replace with new default ($Y $D $y)
+	if(!strchr(sonde.config.ephftp,'$')) strcpy(sonde.config.ephftp,DEFEPH);
 	switch(strlen(config.beaconsym)) {
 		case 0: case 1:
 			strcpy(config.beaconsym,"/`/("); // default: dish antenne, mobile sat station
@@ -471,12 +218,11 @@ void Sonde::setConfig(const char *cfg) {
 		{
 			int idx = 0;
 			char *ptr;
-			while(val) {
+			while(val && idx<28) {
 				ptr = strchr(val,',');
 				if(ptr) *ptr = 0;
 				config.display[idx++] = atoi(val);
 				val = ptr?ptr+1:NULL;
-				LOG_D(TAG, "appending value %d  next is %s\n", config.display[idx-1], val?val:"");
 			}
 			config.display[idx] = -1;
 			break;
@@ -524,6 +270,10 @@ void Sonde::addSonde(float frequency, SondeType type, int active, char *launchsi
 	nSonde++;
 }
 
+void Sonde::markViewChange() {
+	lastViewChangeMs = millis();
+}
+
 // called by updateState (only)
 void Sonde::nextConfig() {
 	currentSonde++;
@@ -537,6 +287,7 @@ void Sonde::nextConfig() {
 			if(currentSonde>=config.maxsonde) currentSonde=0;
 		}
 	}
+	markViewChange();
 }
 void Sonde::nextRxSonde() {
 	rxtask.currentSonde++;
@@ -575,6 +326,7 @@ void Sonde::setup() {
 			}
 		}
 		sonde.currentSonde = rxtask.currentSonde;
+		markViewChange();
 	}
 
 	// update receiver config
@@ -601,9 +353,9 @@ void Sonde::setup() {
 		break;
 	}
 	// debug
-	int freq = (int)sx1278.getFrequency();
-	int afcbw = (int)sx1278.getAFCBandwidth();
-	int rxbw = (int)sx1278.getRxBandwidth();
+	int freq = (int)radio.getFrequency();
+	int afcbw = (int)radio.getAFCBandwidth();
+	int rxbw = (int)radio.getRxBandwidth();
 	LOG_I(TAG, "Sonde::setup() done: Type %s Freq %f, AFC BW: %d, RX BW: %d\n", sondeTypeStr[sondeList[rxtask.currentSonde].type], 0.000001*freq, afcbw, rxbw);
 
 	// reset rxtimer / norxtimer state
@@ -638,22 +390,38 @@ void Sonde::receive() {
 	}
 
 	// state information for RX_TIMER / NORX_TIMER events
-	if(res==RX_OK || res==RX_ERROR) {  // something was received...
+	if(res==RX_OK || res==RX_ERROR || res==RX_NOPOS) {  // something was received...
+		si->lastRx = millis();
 		flashLed( (res==RX_OK)?700:100);
 		if(si->lastState != 1) {
 			si->rxStart = millis();
 			si->lastState = 1;
 			sonde.dispsavectlON();
 		}
+		if(res==RX_OK) {
+			const char *typestr = si->d.typestr[0] ? si->d.typestr : sondeTypeStr[si->type];
+			LOG_I(TAG, "%s idx=%d id=%s frame=%u lat=%.5f lon=%.5f alt=%.0f rssi=%d (~%.0fdBm) afc=%ld Hz",
+				typestr, rxtask.currentSonde,
+				si->d.id[0] ? si->d.id : "?",
+				(unsigned)si->d.frame,
+				si->d.lat, si->d.lon, si->d.alt,
+				si->rssi, -((float)si->rssi / 2),
+				(long)si->afc);
+		} else {
+			LOG_D(TAG, "receive %s idx=%d", (res<=3)?RXstr[res]:"?", rxtask.currentSonde);
+		}
 	} else { // RX Timeout
-		//LOG_I(TAG, "Sonde::receive(): result %d (%s), laststate was %d\n", res, (res<=3)?RXstr[res]:"?", si->lastState);
 		if(si->lastState != 0) {
 			si->norxStart = millis();
 			si->lastState = 0;
+			LOG_I(TAG, "timeout idx=%d @ %.3f MHz rssi=%d (~%.0fdBm)",
+				rxtask.currentSonde, si->freq,
+				si->rssi, -((float)si->rssi / 2));
+		} else {
+			LOG_D(TAG, "timeout idx=%d @ %.3f MHz rssi=%d",
+				rxtask.currentSonde, si->freq, si->rssi);
 		}
 	}
-	// LOG_I(TAG, "debug: res was %d, now lastState is %d\n", res, si->lastState);
-
 
 	// we should handle timer events here, because after returning from receive,
 	// we'll directly enter setup
@@ -665,7 +433,7 @@ void Sonde::receive() {
 	int action = (event==EVT_NONE) ? ACT_NONE : 
                      (event==EVT_RINEX) ? ACT_RINEX_UPDATE : 
 		     (event==EVT_FORMAT) ? ACT_FORMAT_SD : disp.layout->actions[event];
-	if(action!=ACT_NONE) { LOG_I(TAG, "event %x: action is %x\n", event, action); }
+	if(action!=ACT_NONE) { LOG_I(TAG, "event %x: action is %x", event, action); }
 	// If action is to move to a different sonde index, we do update things here, set activate
 	// to force the sx1278 task to call sonde.setup(), and pass information about sonde to
 	// main loop (display update...)
@@ -686,7 +454,7 @@ void Sonde::receive() {
 			rxtask.activate = ACT_SONDE(rxtask.currentSonde);
 		}
 	}
-	LOG_I(TAG, "Sonde:receive(): result %d (%s), event %02x => action %02x\n", res, (res<=3)?RXstr[res]:"?", event, action);
+	LOG_D(TAG, "Sonde:receive(): result %d (%s), event %02x => action %02x", res, (res<=3)?RXstr[res]:"?", event, action);
 	res = (action<<8) | (res&0xff);
 	// let waitRXcomplete resume...
 	rxtask.receiveResult = res;
@@ -704,20 +472,20 @@ rxloop:
 	}
 	if( rxtask.receiveResult == RX_UPDATERSSI ) {
 		rxtask.receiveResult = 0xFFFF;
-		LOG_I(TAG, "RSSI update: %d/2\n", sonde.si()->rssi);
+		//LOG_D(TAG, "RSSI update: %d/2", sonde.si()->rssi);
 		disp.updateDisplayRSSI();
 		goto rxloop;
 	}
 
 	if( rxtask.receiveResult==0xFFFF) {
-		LOG_I(TAG, "TIMEOUT in waitRXcomplete. Should never happen!\n");
+		LOG_I(TAG, "TIMEOUT in waitRXcomplete. Should never happen!");
 		res = RX_TIMEOUT;
 	} else {
 		res = rxtask.receiveResult;
 	}
 	rxtask.receiveResult = 0xFFFF;
 	/// TODO: THis has caused an exception when swithcing back to spectrumm...
-	LOG_I(TAG, "waitRXcomplete returning %04x (%s)\n", res, (res&0xff)<4?RXstr[res&0xff]:"");
+	LOG_D(TAG, "waitRXcomplete returning %04x (%s)", res, (res&0xff)<4?RXstr[res&0xff]:"");
 	// currently used only by RS92
 	switch(sondeList[rxtask.receiveSonde].type) {
 	case STYPE_RS41:
@@ -831,12 +599,14 @@ uint8_t Sonde::updateState(uint8_t event) {
 	}
 	if(event&0x80) {
 		sonde.currentSonde = (event&0x7F);
+		sonde.markViewChange();
 		return ACT_NEXTSONDE;
 	}
 	return 0xFF;
 }
 
 void Sonde::clearAllData(SondeInfo *si) {
+	si->lastRx = 0;
 	// set everything to 0
 	memset(&(si->d), 0, sizeof(SondeData));
 	// set floats to NaN

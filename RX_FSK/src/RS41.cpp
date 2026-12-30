@@ -1,17 +1,12 @@
 
 /* RS41 decoder functions */
 #include "RS41.h"
-#include "SX1278FSK.h"
+#include "Radio.h"
 #include "rsc.h"
 #include "Sonde.h"
 
-#define RS41_DEBUG 1
-
-#if RS41_DEBUG
-#define RS41_DBG(x) x
-#else
-#define RS41_DBG(x)
-#endif
+#define TAG "RS41"
+#include "logger.h"
 
 #define RS41MAXLEN (320)
 static byte data[800];
@@ -211,62 +206,24 @@ int RS41::setup(float frequency, int /*type*/)
 		initialized = true;
 	}
 
-	if(sx1278.ON()!=0) {
-		RS41_DBG(Serial.println("Setting SX1278 power on FAILED"));
+	if(radio.ON()!=0) {
+		LOG_W(TAG, "Setting SX1278 power on FAILED");
 		return 1;
 	}
 	if(DecoderBase::setup(rs41SetupCfg, sonde.config.rs41.agcbw, sonde.config.rs41.rxbw)!=0 ) {
 		return 1;
 	}
-#if 0
-	// all moved to DecoderBase now
-	if(sx1278.setFSK()!=0) {
-		RS41_DBG(Serial.println("Setting FSK mode FAILED"));
-		return 1;
-	}
-	if(sx1278.setBitrate(4800)!=0) {
-		RS41_DBG(Serial.println("Setting bitrate 4800bit/s FAILED"));
-		return 1;
-	}
-
-	if(sx1278.setAFCBandwidth(sonde.config.rs41.agcbw)!=0) {
-		RS41_DBG(Serial.printf("Setting AFC bandwidth %d Hz FAILED", sonde.config.rs41.agcbw));
-		return 1;
-	}
-	if(sx1278.setRxBandwidth(sonde.config.rs41.rxbw)!=0) {
-		RS41_DBG(Serial.printf("Setting RX bandwidth to %d Hz FAILED", sonde.config.rs41.rxbw));
-		return 1;
-	}
-	// Enable auto-AFC, auto-AGC, RX Trigger by preamble
-	if(sx1278.setRxConf(0x1E)!=0) {
-		RS41_DBG(Serial.println("Setting RX Config FAILED"));
-		return 1;
-	}
-	// Set autostart_RX to 01, preamble 0, SYNC detect==on, syncsize=3 (==4 byte
-	//char header[] = "0110.0101 0110.0110 1010.0101 1010.1010";
-
-	//const char *SYNC="\x10\xB6\xCA\x11\x22\x96\x12\xF8";
-	const char *SYNC="\x08\x6D\x53\x88\x44\x69\x48\x1F";
-	if(sx1278.setSyncConf(0x57, 8, (const uint8_t *)SYNC)!=0) {
-		RS41_DBG(Serial.println("Setting SYNC Config FAILED"));
-		return 1;
-	}
-	if(sx1278.setPreambleDetect(0xA8)!=0) {
-		RS41_DBG(Serial.println("Setting PreambleDetect FAILED"));
-		return 1;
-	}
-#endif
 
 	// Packet config 1: fixed len, no mancecer, no crc, no address filter
 	// Packet config 2: packet mode, no home ctrl, no beackn, msb(packetlen)=0)
-	if(sx1278.setPacketConfig(0x08, 0x40)!=0) {
-		RS41_DBG(Serial.println("Setting Packet config FAILED"));
+	if(radio.setPacketConfig(0x08, 0x40)!=0) {
+		LOG_W(TAG, "Setting Packet config FAILED");
 		return 1;
 	}
-	int retval = sx1278.setFrequency(frequency);
+	int retval = radio.setFrequency(frequency);
 	dpos = 0;
 
-        sx1278.clearIRQFlags();
+        radio.clearIRQFlags();
 
 	return retval;
 }
@@ -451,38 +408,16 @@ static void posrs41(const byte b[], uint32_t b_len, uint32_t p)
    x = (double)getint32(b, b_len, p)*0.01;
    y = (double)getint32(b, b_len, p+4UL)*0.01;
    z = (double)getint32(b, b_len, p+8UL)*0.01;
-#if 0
-/* new X sonde are different, handle sats outside this function */
-   uint8_t sats = getcard16(b, b_len, p+18UL)&255UL;
-   Serial.printf("x:%g, y:%g, z:%g  sats:%d\n", x, y, z, sats);
-   si->sats = sats;
-   if( sats<4 || (x==0 && y==0 && z==0) ) {
-      // RS41 sometimes sends frame with all 0
-      // or, if sats<4, data is simply garbage. do not use.
-      if(si->validPos) si->validPos |= 0x80; // flag as old
-      return;
-   }
-#else
-   Serial.printf("x:%g, y:%g, z:%g\n", x, y, z);
+
    if( x==0 && y==0 && z==0 ) {
       // RS41 sometimes sends frame with all 0
       if(si->validPos) si->validPos |= 0x80; // flag as old
       return;           
    }          
-#endif
 
    wgs84r(x, y, z, &lat, &long0, &heig);
-   Serial.print(" ");
    si->lat = (float)(X2C_DIVL(lat,1.7453292519943E-2));
-   Serial.print(si->lat);
-   Serial.print(" ");
    si->lon = (float)(X2C_DIVL(long0,1.7453292519943E-2));
-   Serial.print(si->lon);
-   if (heig<1.E+5 && heig>(-1.E+5)) {
-      Serial.print(" ");
-      Serial.print((uint32_t)heig);
-      Serial.print("m");
-   }
    /*speed */
    vx = (double)getint16(b, b_len, p+12UL)*0.01;
    vy = (double)getint16(b, b_len, p+14UL)*0.01;
@@ -493,15 +428,8 @@ static void posrs41(const byte b[], uint32_t b_len, uint32_t p)
    dir = X2C_DIVL(atang2(vn, ve),1.7453292519943E-2);
    if (dir<0.0) dir = 360.0+dir;
    si->dir = dir;
-   Serial.print(" ");
    si->hs = sqrt(vn*vn+ve*ve);
-   Serial.print(si->hs*3.6);
-   Serial.print("km/h ");
-   Serial.print(dir);
-   Serial.print("deg ");
-   Serial.print((float)vu);
    si->vs = vu;
-   Serial.print("m/s ");
    si->alt = heig;
    if( 0==(int)(lat*10000) && 0==(int)(long0*10000) ) {
       if(si->validPos) {
@@ -511,6 +439,9 @@ static void posrs41(const byte b[], uint32_t b_len, uint32_t p)
    }
    else
       si->validPos = 0x7f;
+   LOG_D(TAG, "posrs41: x:%g,y:%g,z:%g => lat:%.5f lon:%.5f alt:%.0fm %.1fkm/h dir:%.1fdeg %.1fm/s\n",
+         x, y, z,
+         si->lat, si->lon, si->alt, si->hs * 3.6f, si->dir, si->vs);
 } /* end posrs41() */
 
 static uint32_t rs41date(const uint8_t f[])
@@ -528,41 +459,36 @@ static uint32_t rs41date(const uint8_t f[])
 
 
 void ProcessSubframe( byte *subframeBytes, int subframeNumber ) {
+   if(subframeNumber < 0 || subframeNumber >= 51) {
+      LOG_E(TAG, "Invalid subframe number %d\n", subframeNumber);
+      return;
+   }
+
    // the total subframe consists of 51 rows, each row 16 bytes
    // based on https://github.com/bazjo/RS41_Decoding/tree/master/RS41-SGP#Subframe 
    struct subframeBuffer *s = (struct subframeBuffer *)sonde.si()->extra;
    // Allocate on demand
    if(!s) {
       s = (struct subframeBuffer *)malloc( sizeof(struct subframeBuffer) );
-      if(!s) { Serial.println("ProcessSubframe: out of memory"); return; }
+      if(!s) { LOG_W(TAG, "ProcessSubframe: out of memory\n"); return; }
       sonde.si()->extra = s;
       s->valid = 0;
    }
    memcpy( s->rawData+16*subframeNumber, subframeBytes, 16);
    s->valid |= (1ULL << subframeNumber);
-   Serial.printf("subframe %d; valid: %x%08x\n", subframeNumber, (uint32_t)(s->valid>>32), (uint32_t)s->valid);
-   for(int i=0; i<16; i++) { Serial.printf("%02x[%c]", subframeBytes[i],( subframeBytes[i]>20 && subframeBytes[i]<127)? subframeBytes[i] : '.'); }
-   Serial.println("");
+   LOG_D(TAG, "subframe %d; valid: %x%08x\n", subframeNumber, (uint32_t)(s->valid>>32), (uint32_t)s->valid);
+#if 0
+   {
+      char sfbuf[16*6+1];
+      int sfn = 0;
+      for(int i=0; i<16; i++) {
+         sfn += snprintf(sfbuf+sfn, sizeof(sfbuf)-sfn, "%02x[%c]", subframeBytes[i],( subframeBytes[i]>20 && subframeBytes[i]<127)? subframeBytes[i] : '.');
+      }
+      LOG_D(TAG, "%s\n", sfbuf);
+   }$a
+#endif
    // subframeReceived[subframeNumber] = true; // mark this row of the total subframe as complete
 
-   #if 0
-      Serial.printf("subframe number: 0x%02X\n", subframeNumber );
-      Serial.print("subframe values: ");
-      for ( int i = 0; i < 16; i++ ) {
-         Serial.printf( "%02X ", subframeBytes[i] ); 
-      }
-      Serial.println();
-
-      Serial.println("Full subframe");
-      for ( int j = 0; j<51; j++ ) {
-         Serial.printf("%03X ", j*16);
-         for ( int i = 0; i < 16; i++ ) {
-            Serial.printf( "%02X ", s.rawData[j*16+i] ); 
-         }
-         Serial.println();
-      }
-      Serial.println();
-   #endif   
 }
 
 /* Find the water vapor saturation pressure for a given temperature.
@@ -755,7 +681,7 @@ int RS41::decode41(byte *data, int maxlen)
 #endif
 		// check CRC
 		if(!crcrs(data, 560, p, p+len)) {
-			Serial.println("###CRC ERROR###");
+			LOG_D(TAG, "###CRC ERROR###\n");
 			crcok = 0;
 		} else {	
 		switch(typ) {
@@ -767,13 +693,10 @@ int RS41::decode41(byte *data, int maxlen)
 				struct subframeBuffer *sub = (struct subframeBuffer *)sonde.si()->extra;
 				if(sub) { sub->valid = 0; }
 			}
-			Serial.print("#");
 			uint16_t fnr = data[p]+(data[p+1]<<8);
-			Serial.print(fnr);
 			si->vframe = si->frame = fnr;
-			Serial.print("; RS41 ID ");
 			snprintf(buf, 10, "%.8s ", data+p+2);
-			Serial.print(buf);
+			LOG_D(TAG, "#%d; RS41 ID %s\n", fnr, buf);
 			si->batteryVoltage = data[p+10] / 10.0f;
 			// not needed, if we end up here, the type has to be RS41.... si->type=STYPE_RS41;
 			strncpy(si->id, (const char *)(data+p+2), 8);
@@ -797,7 +720,7 @@ int RS41::decode41(byte *data, int maxlen)
 			if(calnr==0x32) {
 				uint16_t cntdown = data[p+24] + (data[p+25]<<8);
 				uint16_t min = cntdown - (cntdown/3600)*3600;
-				Serial.printf("Countdown value: %d\n [%2d:%02d:%02d]", cntdown, cntdown/3600, min/60, min-(min/60)*60);
+				LOG_D(TAG, "Countdown value: %d [%2d:%02d:%02d]\n", cntdown, cntdown/3600, min/60, min-(min/60)*60);
 				si->countKT = cntdown;
 				si->crefKT = fnr;
 			}
@@ -816,18 +739,22 @@ int RS41::decode41(byte *data, int maxlen)
 			// gps time starts jan 6, 1980 0:00. thats 315964800 epoch seconds.
 			// subtracting 86400 yields 315878400UL
 			si->time = (gpstime/1000) + 86382 + gpsweek*604800 + 315878400UL;
+			si->msec = gpstime % 1000;
 			si->validTime = true;
 			}
 			break;
 		case '{': // pos
 			posrs41(data+p, len, 0);
 			si->sats = (data+p)[18];
-			Serial.printf("sats: %d\n", si->sats);
+			LOG_D(TAG, "sats: %d\n", si->sats);
 			// TODO: Maybe check elsewhere if sats < 4 => do not use position
 			break;
-		case '\202':    // pos, new X version
+		case '\202':    // pos + UTC date, new X version. Next byte after seconds is centiseconds.
 			posrs41(data+p, len, 0);
 			si->time = rs41date(data+p+18) - 18;
+			si->msec = 0;
+			if (data[p + 25] < 100)
+				si->msec = data[p + 25] * 10;
 			break;
 		case '\203':   // sat info, new X version
 		{
@@ -880,24 +807,24 @@ int RS41::decode41(byte *data, int maxlen)
 
 	    if ( validPressure ) {
 	       si->pressure = GetRAP( pressureMain, pressureRef1, pressureRef2, ptraw );
-	       Serial.printf("Pressure sensor = %f\n", si->pressure);
+	       LOG_D(TAG, "Pressure sensor = %f\n", si->pressure);
 	    }
 
             if ( validExternalTemperature ) {
                si->temperature = GetRATemp( tempMeasMain, tempMeasRef1, tempMeasRef2,
                                  calibration->value.calT, calibration->value.taylorT, calibration->value.polyT );
-               Serial.printf("External temperature = %f\n", si->temperature );
+               LOG_D(TAG, "External temperature = %f\n", si->temperature );
             }
 
             if ( validHumidity && validExternalTemperature ) {
                si->tempRHSensor = GetRATemp( tempHumiMain, tempHumiRef1, tempHumiRef2, 
                                                     calibration->value.calTU, calibration->value.taylorTU, calibration->value.polyTrh );
-               Serial.printf("Humidity Sensor temperature = %f\n", si->tempRHSensor );
+               LOG_D(TAG, "Humidity Sensor temperature = %f\n", si->tempRHSensor );
                si->relativeHumidity = GetRAHumidity( humidityMain, humidityRef1, humidityRef2, si->tempRHSensor, si->temperature, si->pressure );
 	       // drop humidity if invalid. faulty sonde can cause a value INFINITY that breaks JSON export.
 	       // We must make sure that humitidy is either a number of NAN (INFINIT is >100 so this is handled correctly now)
 	       if(si->relativeHumidity<0 || si->relativeHumidity>100) si->relativeHumidity = NAN;
-               Serial.printf("Relative humidity = %f\n", si->relativeHumidity );
+               LOG_D(TAG, "Relative humidity = %f\n", si->relativeHumidity );
             }
          }
          break;
@@ -908,19 +835,20 @@ int RS41::decode41(byte *data, int maxlen)
 			break;
 		}}
 		p += len;
-		Serial.println();
 	}
 	return (serialok&&crcok) ? 0 : RX_ERROR;
 }
 void RS41::printRaw(uint8_t *data, int len)
 {
-	char buf[3];
-	int i;
-	for(i=0; i<len; i++) {
-		snprintf(buf, 3, "%02X", data[i]);
-		Serial.print(buf);
+	char buf[65];
+	int i = 0;
+	while(i<len) {
+		int n = 0;
+		for(; i<len && n<=62; i++) {
+			n += snprintf(buf+n, sizeof(buf)-n, "%02X", data[i]);
+		}
+		LOG_D(TAG, "%s\n", buf);
 	}
-	Serial.println();
 }
 
 void RS41::bitsToBytes(uint8_t *bits, uint8_t *bytes, int len)
@@ -950,8 +878,8 @@ static uint8_t scramble[64] = {150U,131U,62U,81U,177U,73U,8U,152U,50U,5U,89U,
 
 
 int RS41::receive() {
-	sx1278.setPayloadLength(RS41MAXLEN-8); 
-	int e = sx1278.receivePacketTimeout(1000, data+8);
+	radio.setPayloadLength(RS41MAXLEN-8); 
+	int e = radio.receivePacketTimeout(1000, data+8);
 #if 1
 	if(e) { /*Serial.println("TIMEOUT");*/ return RX_TIMEOUT; } 
 
@@ -988,7 +916,7 @@ int RS41::getSubtype(char *buf, int buflen, SondeInfo *si) {
 	strncpy(buf, sf->value.names.variant, buflen);
 	buf[buflen-1]=0;
 	if(*buf==0) return -1;
-	Serial.printf("subframe valid: %x%08x; subtype=%s\n", (uint32_t)(sf->valid>>32), (uint32_t)sf->valid, buf);
+	LOG_D(TAG, "subframe valid: %x%08x; subtype=%s\n", (uint32_t)(sf->valid>>32), (uint32_t)sf->valid, buf);
 	return 0;
 }
 

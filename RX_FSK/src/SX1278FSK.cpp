@@ -10,7 +10,6 @@
  */
 
 #include "SX1278FSK.h"
-#include "SPI.h"
 #include "Sonde.h"
 #include "Display.h"
 #include "logger.h"
@@ -29,54 +28,58 @@ SX1278FSK::SX1278FSK() {}
 void SX1278FSK::setup(SemaphoreHandle_t lock) 
 {
 	_lock = lock;
-	Serial.println("Setup sx1278");
+	LOG_D(TAG, "Setup sx1278\n");
 	if(_lock) SPI_MUTEX_LOCK();
-	digitalWrite(sonde.config.sx1278_ss, HIGH);
-	pinMode(sonde.config.sx1278_ss, OUTPUT);
-	Serial.printf("Configuing SX1278FSK SPI with miso=%d, mosi=%d, sck=%d, ss=%d\n", sonde.config.sx1278_miso,
+	LOG_D(TAG, "Configuing SX1278FSK SPI with miso=%d, mosi=%d, sck=%d, ss=%d\n", sonde.config.sx1278_miso,
 		sonde.config.sx1278_mosi, sonde.config.sx1278_sck, sonde.config.sx1278_ss);
-	SPI.begin(sonde.config.sx1278_sck, sonde.config.sx1278_miso, sonde.config.sx1278_mosi, -1); // no hardware CS
-	// was:  SPI.begin();
-
-	//Set most significant bit first
-	SPI.setBitOrder(MSBFIRST);
-	//Divide the clock frequency
-	SPI.setClockDivider(SPI_CLOCK_DIV2);
-	//Set data mode
-	SPI.setDataMode(SPI_MODE0);
+	spi_bus_config_t buscfg = {};
+	buscfg.mosi_io_num = sonde.config.sx1278_mosi;
+	buscfg.miso_io_num = sonde.config.sx1278_miso;
+	buscfg.sclk_io_num = sonde.config.sx1278_sck;
+	buscfg.quadwp_io_num = -1;
+	buscfg.quadhd_io_num = -1;
+	// ESP_ERR_INVALID_STATE: a TFT or SD card on the same pins has already initialized the bus
+	esp_err_t err = spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_DISABLED);
+	if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+		spi_device_interface_config_t devcfg = {};
+		devcfg.mode = 0;
+		devcfg.clock_speed_hz = 10000000;
+		devcfg.spics_io_num = sonde.config.sx1278_ss;
+		devcfg.cs_ena_posttrans = 2;	// SX1278 needs 100 ns NSS hold time
+		devcfg.queue_size = 1;
+		err = spi_bus_add_device(SPI3_HOST, &devcfg, &_spi);
+	}
+	if (err != ESP_OK) LOG_E(TAG, "SPI setup failed: %s\n", esp_err_to_name(err));
 	if(_lock) SPI_MUTEX_UNLOCK();
 };
 
-
-static SPISettings spiset = SPISettings(10000000L, MSBFIRST, SPI_MODE0);
+// Transfer one register (address and data byte). Returns the data byte sent by the SX1278
+byte SX1278FSK::transferRegister(byte address, byte data)
+{
+	spi_transaction_t t = {};
+	t.flags = SPI_TRANS_USE_TXDATA | SPI_TRANS_USE_RXDATA;
+	t.length = 16;
+	t.tx_data[0] = address;
+	t.tx_data[1] = data;
+	if(_lock) SPI_MUTEX_LOCK();
+	spi_device_polling_transmit(_spi, &t);
+	if(_lock) SPI_MUTEX_UNLOCK();
+	return t.rx_data[1];
+}
 
 /*
 Function: Turns the module ON.
 Returns: 0 on success, 1 otherwise
 */
-uint8_t SX1278FSK::ON()
+uint8_t SX1278FSK::ON(bool rssiSmooth)
 {
-	uint8_t state = 2;
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'ON'"));
-#endif
-
-	// Set Maximum Over Current Protection
-	state = setMaxCurrent(0x1B);
-	if( state == 0 )
-	{
-#if (SX1278FSK_debug_mode > 1)
-		Serial.println(F("## Setting ON with maximum current supply ##"));
-		Serial.println();
-#endif
-	}
-	else
-	{
-		return 1;
-	}
 	// set FSK mode
-	state = setFSK();
+	uint8_t state = setFSK();
+	if( state == 0 && rssiSmooth )
+	{
+		// RssiSmoothing=3 → 2^(3+1)=16 samples (see PR #592 / issue #523)
+		writeRegister(REG_RSSI_CONFIG, 0x03);
+	}
 	return state;
 }
 
@@ -86,22 +89,14 @@ Returns: Nothing
 */
 void SX1278FSK::OFF()
 {
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'OFF'"));
-#endif
 
-	//SPI.end();
 #if 0
 	// Powering the module
 	pinMode(SX1278_SS,OUTPUT);
 	digitalWrite(SX1278_SS,LOW);
 #endif
 
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println(F("## Setting OFF ##"));
-	Serial.println();
-#endif
+	//LOG_D(TAG, "## Setting OFF ##\n");
 }
 
 /*
@@ -112,30 +107,14 @@ Parameters:
 */
 byte SX1278FSK::readRegister(byte address)
 {
-	byte value = 0x00;
+	bitClear(address, 7);		// Bit 7 cleared to read from registers
+	byte value = transferRegister(address, 0x00);
 
-	if(_lock) SPI_MUTEX_LOCK();
-	digitalWrite(sonde.config.sx1278_ss,LOW);
-	SPI.beginTransaction(spiset);
-
-	//delay(1);
-	bitClear(address, 7);		// Bit 7 cleared to write in registers
-	SPI.transfer(address);
-	value = SPI.transfer(0x00);
-	SPI.endTransaction();
-	digitalWrite(sonde.config.sx1278_ss,HIGH);
-
-#if (SX1278FSK_debug_mode > 1)
+#if 0
 	if(address!=0x3F) {
-		Serial.print(F("## Reading:  ##\t"));
-		Serial.print(F("Register "));
-		Serial.print(address, HEX);
-		Serial.print(F(":  "));
-		Serial.print(value, HEX);
-		Serial.println();
+		LOG_D(TAG, "## Reading:  ## Register %X:  %X\n", address, value);
 	}
 #endif
-	if(_lock) SPI_MUTEX_UNLOCK();
 	return value;
 }
 
@@ -148,27 +127,13 @@ Parameters:
 */
 void SX1278FSK::writeRegister(byte address, byte data)
 {
-	if(_lock) SPI_MUTEX_LOCK();
-	digitalWrite(sonde.config.sx1278_ss,LOW);
-	SPI.beginTransaction(spiset);
+	bitSet(address, 7);			// Bit 7 set to write in registers
+	transferRegister(address, data);
 
-	//delay(1);
-	bitSet(address, 7);			// Bit 7 set to read from registers
-	SPI.transfer(address);
-	SPI.transfer(data);
-	SPI.endTransaction();
-	digitalWrite(sonde.config.sx1278_ss,HIGH);
-
-#if (SX1278FSK_debug_mode > 1)
-	Serial.print(F("## Writing:  ##\t"));
-	Serial.print(F("Register "));
 	bitClear(address, 7);
-	Serial.print(address, HEX);
-	Serial.print(F(":  "));
-	Serial.print(data, HEX);
-	Serial.println();
+#if 0
+	LOG_D(TAG, "## Writing:  ## Register %X:  %X\n", address, data);
 #endif
-	if(_lock) SPI_MUTEX_UNLOCK();
 }
 
 /*
@@ -199,9 +164,7 @@ void SX1278FSK::clearIRQFlags()
 		writeRegister(REG_OP_MODE, st0);
 	}
 #endif
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println(F("## FSK flags cleared ##"));
-#endif
+	//LOG_D(TAG, "## FSK flags cleared ##\n");
 }
 
 /*
@@ -217,15 +180,11 @@ uint8_t SX1278FSK::setFSK()
 	byte st0;
 	//byte config1;
 
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'setFSK'"));
-#endif
-
 	writeRegister(REG_OP_MODE, FSK_SLEEP_MODE);	// Sleep mode (mandatory to change mode)
 	// If we are in LORA mode, above line activate Sleep mode, but does not change mode to FSK
 	// as mode change is only allowed in sleep mode. Next line changes to FSK
 	writeRegister(REG_OP_MODE, FSK_SLEEP_MODE);
+	delay(2);	// stay in sleep mode for at least 1 ms
 
 	writeRegister(REG_OP_MODE, FSK_STANDBY_MODE);	// FSK standby mode
 
@@ -240,17 +199,10 @@ uint8_t SX1278FSK::setFSK()
 	if( st0 == FSK_STANDBY_MODE )
 	{ // FSK mode
 		state = 0;
-#if (SX1278FSK_debug_mode > 1)
-		Serial.println(F("## FSK set with success ##"));
-		Serial.println();
-#endif
+		//LOG_D(TAG, "## FSK set with success ##\n");
 	} else { // LoRa mode
 		state = 1;
-		Serial.println( st0 );
-#if (SX1278FSK_debug_mode > 1)
-		Serial.println(F("** There has been an error while setting FSK **"));
-		Serial.println();
-#endif
+		LOG_W(TAG, "setFSK failed: unexpected op mode register 0x%02X\n", st0);
 	}
 	return state;
 }
@@ -437,19 +389,9 @@ uint16_t SX1278FSK::getPreambleLength()
 {
 	uint16_t p_length;
 
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'getPreambleLength'"));
-#endif
-
 	p_length = readRegister(REG_PREAMBLE_MSB_FSK);
 	p_length = (p_length<<8) | readRegister(REG_PREAMBLE_LSB_FSK);
-#if (SX1278FSK_debug_mode > 1)
-		Serial.print(F("## Preamble length configured is "));
-		Serial.print(p_length, HEX);
-		Serial.print(F(" ##"));
-		Serial.println();
-#endif
+	LOG_D(TAG, "## Preamble length configured is %X ##\n", p_length);
 	return p_length;
 }
 
@@ -467,11 +409,6 @@ uint8_t SX1278FSK::setPreambleLength(uint16_t l)
 	byte st0;
 	int8_t state = 2;
 
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'setPreambleLength'"));
-#endif
-
 	st0 = readRegister(REG_OP_MODE);	// Save the previous status
 
 	writeRegister(REG_OP_MODE, FSK_STANDBY_MODE);    // Set Standby mode to write in registers
@@ -480,12 +417,7 @@ uint8_t SX1278FSK::setPreambleLength(uint16_t l)
 	writeRegister(REG_PREAMBLE_LSB_FSK, l&0xFF);
 
 	state = 0;
-#if (SX1278FSK_debug_mode > 1)
-	Serial.print(F("## Preamble length "));
-	Serial.print(l, HEX);
-	Serial.println(F(" has been successfully set ##"));
-	Serial.println();
-#endif
+	LOG_D(TAG, "## Preamble length %X has been successfully set ##\n", l);
 
 	if(st0 != FSK_STANDBY_MODE) {
 		writeRegister(REG_OP_MODE, st0);	// Getting back to previous status
@@ -500,17 +432,9 @@ Returns: configured length; -1 on error
 int SX1278FSK::getPayloadLength()
 {	
 	int length;
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'getPayloadLength'"));
-#endif
 	length = readRegister(REG_PAYLOAD_LENGTH_FSK);
 
-#if (SX1278FSK_debug_mode > 1)
-	Serial.print(F("## Payload length configured is "));
-	Serial.print(length);
-	Serial.println(F(" ##"));
-#endif
+	LOG_D(TAG, "## Payload length configured is %d ##\n", length);
 	return length;
 }
 
@@ -521,10 +445,6 @@ Returns: 0 for ok, otherwise error
 */
 uint8_t SX1278FSK::setPayloadLength(int len)
 {	
-#if (SX1278FSK_debug_mode > 1)
-	Serial.print(F("Starting 'setPayloadLength'"));
-	Serial.println(len);
-#endif
 	uint8_t conf2 = readRegister(REG_PACKET_CONFIG2);
 	conf2 = (conf2 & 0xF8) | ( (len>>8)&0x7 );
 	writeRegister(REG_PACKET_CONFIG2, conf2);
@@ -552,11 +472,7 @@ int16_t SX1278FSK::getRSSI()
 	//rssi_mean = rssi_mean / total;	
 	//RSSI = rssi_mean;
 
-#if (SX1278FSK_debug_mode > 0)
-	Serial.print(F("## RSSI value is "));
-	Serial.print(RSSI);
-	Serial.println(F(" ##"));
-#endif
+	//LOG_D(TAG, "## RSSI value is %d ##\n", RSSI);
 	return RSSI;
 }
 
@@ -593,97 +509,6 @@ void SX1278FSK::setRawAFC(uint16_t afc) {
 }
 
 /*
-Function: Gets the current supply limit of the power amplifier, protecting battery chemistries.
-Returns: Integer that determines if there has been any error
-state = 2  --> The command has not been executed
-state = 1  --> There has been an error while executing the command
-state = 0  --> The command has been executed with no errors
-Parameters:
-rate: value to compute the maximum current supply. Maximum current is 45+5*'rate' [mA]
-*/
-int SX1278FSK::getMaxCurrent()
-{
-	int value;
-
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'getMaxCurrent'"));
-#endif
-
-	value = readRegister(REG_OCP);
-
-	// extract only the OcpTrim value from the OCP register
-	value &= 0b00011111;
-
-	if( value <= 15 ) {
-		value = (45 + (5 * value));
-	} else if( value <= 27 ) {
-		value = (-30 + (10 * value));
-	} else {
-		value = 240;		
-	}
-#if (SX1278FSK_debug_mode > 1)
-	Serial.print(F("## Maximum current supply configured is "));
-	Serial.print(value, DEC);
-	Serial.println(F(" mA ##"));
-	Serial.println();
-#endif
-	return value;
-}
-
-/*
-Function: Limits the current supply of the power amplifier, protecting battery chemistries.
-Returns: Integer that determines if there has been any error
-state = 2  --> The command has not been executed
-state = 1  --> There has been an error while executing the command
-state = 0  --> The command has been executed with no errors
-state = -1 --> Forbidden parameter value for this function
-Parameters:
-rate: value to compute the maximum current supply. Range: 0x00 to 0x1B. The 
-Maximum current is:
-Imax = 45+5*OcpTrim [mA] 	if OcpTrim <= 15 (120 mA) /
-Imax = -30+10*OcpTrim [mA] 	if 15 < OcpTrim <= 27 (130 to 240 mA)
-Imax = 240mA 				for higher settings
-*/
-int8_t SX1278FSK::setMaxCurrent(uint8_t rate)
-{
-	int8_t state = 2;
-	byte st0;
-
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'setMaxCurrent'"));
-#endif
-
-	// Maximum rate value = 0x1B, because maximum current supply = 240 mA
-	if (rate > 0x1B)
-	{
-		state = -1;
-#if (SX1278FSK_debug_mode > 1)
-		Serial.print(F("** Maximum current supply is 240 mA, "));
-		Serial.println(F("so maximum parameter value must be 27 (DEC) or 0x1B (HEX) **"));
-		Serial.println();
-#endif
-	}
-	else
-	{
-		// Enable Over Current Protection
-		rate |= 0b00100000;
-
-		//state = 1;
-		st0 = readRegister(REG_OP_MODE);	// Save the previous status
-		writeRegister(REG_OP_MODE, FSK_STANDBY_MODE);	// Set FSK Standby mode to write in registers
-		writeRegister(REG_OCP, rate);		// Modifying maximum current supply
-		if(st0 != FSK_STANDBY_MODE) {
-			writeRegister(REG_OP_MODE, st0);		// Getting back to previous status
-		}
-		state = 0;
-	}
-	return state;
-}
-
-
-/*
 Function: Configures the module to receive information.
 Returns: Integer that determines if there has been any error
 state = 2  --> The command has not been executed
@@ -693,17 +518,11 @@ state = 0  --> The command has been executed with no errors
 uint8_t SX1278FSK::receive()
 {
 	uint8_t state = 1;
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'receive'"));
-#endif
 	// TODO: Is there anything else to be done?
 	//
 	writeRegister(REG_OP_MODE, FSK_RX_MODE);  
 	state = 0;
-#if (SX1278FSK_debug_mode > 1)
-		Serial.println(F("## Receiving FSK mode activated with success ##"));
-#endif
+	//LOG_D(TAG, "## Receiving FSK mode activated with success ##\n");
 	return state;
 }
 
@@ -717,23 +536,17 @@ Parameters:
 	wait: timeout in ms
 	data: memory where to place received data
 */
-uint8_t SX1278FSK::receivePacketTimeout(uint32_t wait, byte *data)
+uint8_t SX1278FSK::receivePacketTimeout(uint32_t wait, uint8_t *data)
 {
 	int di=0;
 	uint8_t state = 2;
 	unsigned long previous;
 	byte value = 0x00;
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'receivePacketTimeout'"));
-#endif
 	// set RX mode
 	state = receive();
 	if(state != 0) { delay(500); return state; }
 
-#if (SX1278FSK_debug_mode > 0)
-	Serial.println(F("RX mode sucessfully activated"));
-#endif
+	//LOG_D(TAG, "RX mode sucessfully activated\n");
 	previous = millis();
 	/// FSK mode
 	value = readRegister(REG_IRQ_FLAGS2);
@@ -751,8 +564,7 @@ uint8_t SX1278FSK::receivePacketTimeout(uint32_t wait, byte *data)
 				int rssi=getRSSI();
 				int afc=getAFC();
 #if 0
-				Serial.printf("Test(%d): RSSI=%d", rxtask.currentSonde, rssi/2);
-				Serial.print("Test: AFC="); Serial.println(afc);
+				LOG_D(TAG, "Test(%d): RSSI=%d AFC=%d\n", rxtask.currentSonde, rssi/2, afc);
 #endif
 				sonde.sondeList[rxtask.currentSonde].rssi = rssi;
 				sonde.sondeList[rxtask.currentSonde].afc = afc;
@@ -763,7 +575,7 @@ uint8_t SX1278FSK::receivePacketTimeout(uint32_t wait, byte *data)
 			}
 			if(di>520) {
 				// TODO
-				Serial.println("TOO MUCH DATA");
+				LOG_W(TAG, "TOO MUCH DATA (frame too long)\n");
 				break;
 			}
 			previous = millis(); // reset timeout after receiving data
@@ -773,23 +585,23 @@ uint8_t SX1278FSK::receivePacketTimeout(uint32_t wait, byte *data)
 		value = readRegister(REG_IRQ_FLAGS2);
 	}
 	if( !ready || bitRead(value, 6)==0) {
-#if 1&&(SX1278FSK_debug_mode > 0)
-		Serial.println(F("** The timeout has expired **"));
-		Serial.println();
-#endif
+		LOG_D(TAG, "** The timeout has expired **\n");
 		sonde.si()->rssi = getRSSI();
 		writeRegister(REG_OP_MODE, FSK_STANDBY_MODE);	// Setting standby FSK mode
 		return 1;  // TIMEOUT
 	}
 
-#if (SX1278FSK_debug_mode > 0)
-	Serial.printf("## Packet received [%d bytes]:\n", di);
-	for(unsigned int i = 0; i < di; i++)
+#if 0
+	LOG_D(TAG, "## Packet received [%d bytes]:\n", di);
+	// Print payload as hex, 16 bytes per log line (the logger emits one line per call)
+	for(int i = 0; i < di; i += 16)
 	{
-		Serial.print(data[i], HEX);		// Printing payload
-		Serial.print("|");
+		char line[16*3+1];
+		int n = 0;
+		for(int j = i; j < di && j < i+16; j++)
+			n += snprintf(line+n, sizeof(line)-n, "%02X|", data[j]);
+		LOG_D(TAG, "%s\n", line);
 	}
-	Serial.println(F(" ##"));
 #endif
 	if(di==0) { delay(1000); } 
 	state = 0;
@@ -813,11 +625,6 @@ uint8_t SX1278FSK::getTemp()
 	byte st0;
 	uint8_t state = 2;
 
-#if (SX1278FSK_debug_mode > 1)
-	Serial.println();
-	Serial.println(F("Starting 'getTemp'"));
-#endif
-
 	st0 = readRegister(REG_OP_MODE);	// Save the previous status
 
 	if( _modem == LORA )
@@ -840,12 +647,7 @@ uint8_t SX1278FSK::getTemp()
 	}
 
 
-#if (SX1278FSK_debug_mode > 1)
-	Serial.print(F("## Temperature is: "));
-	Serial.print(_temp);
-	Serial.println(F(" ##"));
-	Serial.println();
-#endif
+	LOG_D(TAG, "## Temperature is: %d ##\n", (int)_temp);
 
 	if( _modem == LORA )
 	{
@@ -865,7 +667,7 @@ state = 0  --> The command has been executed with no errors
 */
 void SX1278FSK::showRxRegisters()
 {	
-	Serial.println(F("\n--- Show RX register ---"));
+	LOG_D(TAG, "--- Show RX register ---\n");
 
 	// variable
 	byte reg;	
@@ -873,18 +675,76 @@ void SX1278FSK::showRxRegisters()
 	for(int i = 0x00; i < 0x80; i++)
 	{
 		reg = readRegister(i);	
-		Serial.print(F("Reg 0x"));
-		Serial.print(i, HEX);
-		Serial.print(F(":"));
-		Serial.print(reg, HEX);
-		Serial.println();
+		LOG_D(TAG, "Reg 0x%X:%X\n", i, reg);
 		delay(100);
 	}
 
-	Serial.println(F("------------------------"));
+	LOG_D(TAG, "------------------------\n");
 
 }
 #endif
 
-SemaphoreHandle_t globalLock =xSemaphoreCreateMutex();
+void SX1278FSK::startRX()
+{
+	writeRegister(REG_PLL_HOP, PLL_HOP_OFF);
+	writeRegister(REG_OP_MODE, FSK_RX_MODE);
+}
+
+uint8_t SX1278FSK::fifoStatus()
+{
+	uint8_t flags = readRegister(REG_IRQ_FLAGS2);
+	uint8_t status = 0;
+	if (bitRead(flags, 6)) status |= FIFO_EMPTY;
+	if (bitRead(flags, 7)) status |= FIFO_FULL;
+	if (bitRead(flags, 4)) status |= FIFO_OVERRUN;
+	if (bitRead(flags, 2)) status |= FIFO_PAYLOAD_READY;
+	return status;
+}
+
+uint8_t SX1278FSK::readFifoByte()
+{
+	return readRegister(REG_FIFO);
+}
+
+bool SX1278FSK::preambleDetected()
+{
+	return (readRegister(REG_IRQ_FLAGS1) & 2) != 0;
+}
+
+void SX1278FSK::scanBegin(float chanbw, uint8_t smooth)
+{
+	writeRegister(REG_PLL_HOP, PLL_HOP_ON);
+	setRxBandwidth(chanbw);
+	writeRegister(REG_RSSI_CONFIG, smooth & 0x07);
+	uint8_t fmsb = readRegister(REG_FRF_MSB);
+	uint8_t fmid = readRegister(REG_FRF_MID);
+	uint8_t flsb = readRegister(REG_FRF_LSB);
+	_scan_lastfrf = ((uint32_t)fmsb << 16) | ((uint32_t)fmid << 8) | flsb;
+	writeRegister(REG_OP_MODE, FSK_RX_MODE);
+}
+
+void SX1278FSK::scanSetFrequency(float f)
+{
+	uint32_t frf = f * 1.0 * (1<<19) / SX127X_CRYSTAL_FREQ;
+	if( (_scan_lastfrf>>16)!=(frf>>16) ) {
+		writeRegister(REG_FRF_MSB, (frf&0xff0000)>>16);
+	}
+	if( ((_scan_lastfrf&0x00ff00)>>8) != ((frf&0x00ff00)>>8) ) {
+		writeRegister(REG_FRF_MID, (frf&0x00ff00)>>8);
+	}
+	writeRegister(REG_FRF_LSB, (frf&0x0000ff));
+	_scan_lastfrf = frf;
+}
+
+int SX1278FSK::scanRSSI()
+{
+	return -(int)readRegister(REG_RSSI_VALUE_FSK);
+}
+
+void SX1278FSK::scanEnd()
+{
+	writeRegister(REG_PLL_HOP, PLL_HOP_OFF);
+}
+
 SX1278FSK sx1278 = SX1278FSK();
+Radio &radio = sx1278;

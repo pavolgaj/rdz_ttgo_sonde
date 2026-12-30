@@ -1,0 +1,413 @@
+/* Live map page (livemap.html), part of app.css. Colors come from the tokens in style.css;
+   only the translucent ones are defined here. */
+html.livemap-page {
+	--map-chrome-bg: rgba(255, 255, 255, 0.82);
+	--map-chrome-border: rgba(26, 29, 33, 0.12);
+	--map-chrome-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+	--map-btn-bg: rgba(255, 255, 255, 0.92);
+	--map-tip-bg: rgba(255, 255, 255, 0.78);
+	--map-tip-speed: #0b6e4f;
+}
+@media (prefers-color-scheme: dark) {
+	html.livemap-page:not([data-theme="light"]) {
+		--map-chrome-bg: rgba(28, 33, 40, 0.86);
+		--map-chrome-border: rgba(232, 234, 237, 0.12);
+		--map-chrome-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+		--map-btn-bg: rgba(28, 33, 40, 0.92);
+		--map-tip-bg: rgba(28, 33, 40, 0.8);
+		--map-tip-speed: #6ce9a6;
+	}
+}
+html.livemap-page[data-theme="dark"] {
+	--map-chrome-bg: rgba(28, 33, 40, 0.86);
+	--map-chrome-border: rgba(232, 234, 237, 0.12);
+	--map-chrome-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+	--map-btn-bg: rgba(28, 33, 40, 0.92);
+	--map-tip-bg: rgba(28, 33, 40, 0.8);
+	--map-tip-speed: #6ce9a6;
+}
+
+html.livemap-page,
+html.livemap-page body.livemap-page {
+	display: block;
+	width: 100%;
+	height: 100%;
+	margin: 0;
+	overflow: hidden;
+	text-align: left;
+	box-sizing: border-box;
+	color: var(--text);
+}
+html.livemap-page:not(.embedded) body.livemap-page {
+	padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
+}
+html.livemap-page.embedded body.livemap-page {
+	padding: 0;
+}
+html.livemap-page.embedded .map-title { display: none; }
+
+#map {
+	height: 100%;
+	width: 100%;
+	margin: 0;
+	padding: 0;
+}
+
+.leaflet-gps-icon { animation: fading 1.4s infinite; }
+@keyframes fading { 0% { opacity: 0.7; } 50% { opacity: 1; } 100% { opacity: 0.7; } }
+
+/* Hard-size map markers so native PNG dims (e.g. 64px balloon) cannot blow up if Leaflet attrs lag. */
+html.livemap-page img.leaflet-marker-icon.map-marker-balloon,
+html.livemap-page img.leaflet-marker-icon.map-marker-chute {
+	width: 28px !important;
+	height: 28px !important;
+}
+html.livemap-page img.leaflet-marker-icon.map-marker-landing {
+	width: 22px !important;
+	height: 22px !important;
+}
+html.livemap-page img.leaflet-marker-icon.map-marker-burst {
+	width: 16px !important;
+	height: 16px !important;
+}
+html.livemap-page img.leaflet-marker-icon.map-marker-gps {
+	width: 18px !important;
+	height: 18px !important;
+}
+
+.leaflet-header {
+	text-align: center;
+	width: min(300px, calc(100vw - 88px));
+	box-shadow: var(--map-chrome-shadow);
+	border: 1px solid var(--map-chrome-border);
+	border-top: 0;
+	border-bottom-left-radius: 6px;
+	border-bottom-right-radius: 6px;
+	pointer-events: auto !important;
+	font-size: 15px;
+	line-height: 1.4;
+	color: var(--text);
+	backdrop-filter: blur(6px);
+	-webkit-backdrop-filter: blur(6px);
+}
+.leaflet-header .map-title {
+	display: block;
+	font-size: 12px;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--muted);
+	margin-bottom: 2px;
+}
+.leaflet-header .sonde-idline {
+	font-weight: 700;
+	font-size: 16px;
+}
+.leaflet-header .sonde-meta {
+	margin-top: 2px;
+	font-size: 13px;
+	color: var(--muted);
+}
+.leaflet-header #settings, .leaflet-header #sonde_detail { display: none; }
+.leaflet-header #sonde_detail {
+	margin-top: 4px;
+	font-size: 15px;
+}
+.leaflet-header label { display: block; margin-top: 6px; font-size: 11px; color: var(--muted); }
+.leaflet-header input[type="text"] {
+	width: 72px;
+	margin: 0 4px;
+	border: 1px solid var(--map-chrome-border);
+	border-radius: 4px;
+	background: var(--map-btn-bg);
+	color: var(--text);
+	padding: 2px 4px;
+}
+.leaflet-header #submit { margin: 8px auto 2px; }
+.leaflet-header #submit input {
+	border: 1px solid var(--map-chrome-border);
+	border-radius: 4px;
+	background: var(--map-btn-bg);
+	color: var(--text);
+	padding: 4px 10px;
+	cursor: pointer;
+}
+.leaflet-header #settings {
+	text-align: left;
+	padding-top: 4px;
+	border-top: 1px solid var(--map-chrome-border);
+	margin-top: 6px;
+}
+.leaflet-header #settings small { display: block; color: var(--muted); margin-top: 4px; }
+
+.leaflet-footer {
+	display: none;
+	text-align: center;
+	width: min(240px, calc(100vw - 88px));
+	box-shadow: var(--map-chrome-shadow);
+	border: 1px solid var(--map-chrome-border);
+	border-bottom: 0;
+	border-top-left-radius: 6px;
+	border-top-right-radius: 6px;
+	font-size: 15px;
+	line-height: 1.4;
+	color: var(--text);
+	backdrop-filter: blur(6px);
+	-webkit-backdrop-filter: blur(6px);
+}
+.leaflet-footer .gps-label { color: var(--muted); font-weight: 600; }
+.leaflet-center {
+	left: 0;
+	right: 0;
+	margin: 0 auto;
+	padding: 6px 8px;
+	background: var(--map-chrome-bg);
+}
+
+/* Must beat Leaflet .leaflet-bar a { display:block; line-height:26px; width/height:26px }. */
+html.livemap-page .leaflet-control-btnstrip a {
+	display: flex !important;
+	align-items: center;
+	justify-content: center;
+	box-sizing: border-box;
+	width: 30px !important;
+	height: 30px !important;
+	line-height: 1 !important;
+	padding: 0 !important;
+	font-size: 15px;
+	overflow: hidden;
+	background: var(--map-btn-bg) !important;
+	color: var(--text) !important;
+}
+html.livemap-page .leaflet-control-btnstrip .map-btn-icon {
+	width: 16px !important;
+	height: 16px !important;
+	max-width: 16px;
+	max-height: 16px;
+	display: block;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	object-fit: contain;
+	flex: 0 0 auto;
+}
+html.livemap-page .leaflet-control-btnstrip .map-btn-icon-sm {
+	width: 14px !important;
+	height: 14px !important;
+	max-width: 14px;
+	max-height: 14px;
+}
+/* Status RX dot: neutralize .ldot margin-top that was for the header strip. */
+html.livemap-page .leaflet-control-btnstrip #status {
+	display: flex !important;
+	align-items: center;
+	justify-content: center;
+}
+html.livemap-page .leaflet-control-btnstrip #status .ldot {
+	margin: 0;
+	flex: 0 0 auto;
+}
+/* Larger layers button (Leaflet-control sized); icon is an <img>, not background (survives background:!important). */
+html.livemap-page .leaflet-control-btnstrip #basemap-btn.basemap-layers-toggle {
+	width: 36px !important;
+	height: 36px !important;
+}
+html.livemap-page .leaflet-control-btnstrip #basemap-btn.basemap-layers-toggle .map-btn-layers {
+	width: 26px !important;
+	height: 26px !important;
+	max-width: 26px;
+	max-height: 26px;
+	display: block;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	object-fit: contain;
+	flex: 0 0 auto;
+}
+html.livemap-page .leaflet-control-btnstrip #basemap-btn.basemap-layers-toggle.active {
+	background: color-mix(in srgb, var(--accent) 22%, var(--map-btn-bg)) !important;
+}
+
+/* Basemap picker: flyout beside the button (toward map), does not resize the control strip. */
+html.livemap-page .basemap-popover {
+	display: none;
+	position: absolute;
+	z-index: 1100;
+	min-width: 9.5rem;
+	padding: 6px 8px 8px;
+	border-radius: 6px;
+	border: 1px solid var(--map-chrome-border);
+	background: var(--map-chrome-bg);
+	color: var(--text);
+	box-shadow: var(--map-chrome-shadow);
+	backdrop-filter: blur(6px);
+	-webkit-backdrop-filter: blur(6px);
+	font-size: 12px;
+	line-height: 1.35;
+	pointer-events: auto;
+}
+html.livemap-page .basemap-popover.open { display: block; }
+html.livemap-page .basemap-popover-title {
+	font-size: 10px;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--muted);
+	margin: 0 0 4px;
+}
+html.livemap-page .basemap-option {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 2px;
+	cursor: pointer;
+	border-radius: 4px;
+	white-space: nowrap;
+}
+html.livemap-page .basemap-option:hover {
+	background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+html.livemap-page .basemap-option input {
+	margin: 0;
+	accent-color: var(--accent);
+}
+html.livemap-page .basemap-key-hint {
+	font-size: 10px;
+	color: var(--muted);
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+}
+html.livemap-page .leaflet-control-btnstrip #lastrx-btn.lastrx-toggle.active {
+	background: color-mix(in srgb, var(--accent) 22%, var(--map-btn-bg)) !important;
+}
+html.livemap-page .lastrx-popover {
+	max-height: min(50vh, 280px);
+	overflow-y: auto;
+	min-width: 12.5rem;
+}
+html.livemap-page .lastrx-popover .last-rx-item {
+	align-items: flex-start;
+	white-space: normal;
+}
+html.livemap-page .lastrx-popover .last-rx-item input {
+	margin-top: 2px;
+}
+html.livemap-page .lastrx-popover .last-rx-body {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+	min-width: 0;
+}
+html.livemap-page .lastrx-popover .last-rx-main {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 4px;
+}
+html.livemap-page .lastrx-popover .last-rx-id { font-weight: 600; }
+html.livemap-page .lastrx-popover .last-rx-newest { color: #e67e22; }
+html.livemap-page .lastrx-popover .last-rx-time {
+	font-size: 10px;
+	line-height: 1.2;
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
+html.livemap-page .lastrx-popover .last-rx-empty {
+	color: var(--muted);
+	font-size: 11px;
+	padding: 4px 2px;
+}
+.leaflet-bar {
+	border: 1px solid var(--map-chrome-border) !important;
+	box-shadow: var(--map-chrome-shadow) !important;
+}
+.leaflet-bar a {
+	background: var(--map-btn-bg) !important;
+	color: var(--text) !important;
+	border-bottom-color: var(--map-chrome-border) !important;
+}
+.leaflet-bar a:hover { background: color-mix(in srgb, var(--accent) 16%, var(--map-btn-bg)) !important; }
+
+.sondeTooltip {
+	background: var(--map-tip-bg) !important;
+	border: 1px solid var(--map-chrome-border) !important;
+	color: var(--text) !important;
+	box-shadow: var(--map-chrome-shadow) !important;
+	font-size: 13px;
+	font-weight: 700;
+	padding: 3px 7px !important;
+	border-radius: 4px !important;
+}
+.sondeTooltip::before { border-right-color: var(--map-tip-bg) !important; }
+.sondeTooltip .tooltip-container { line-height: 1.3; }
+.sondeTooltip .tooltip-idrow {
+	display: flex;
+	justify-content: space-between;
+	align-items: baseline;
+	gap: 8px;
+}
+.sondeTooltip .tooltip-id { font-weight: 700; }
+.sondeTooltip .tooltip-freq {
+	font-size: 10px;
+	font-weight: 600;
+	opacity: 0.85;
+	white-space: nowrap;
+}
+.sondeTooltip .text-speed {
+	font-weight: 600;
+	color: var(--map-tip-speed);
+	font-size: 12px;
+}
+html.livemap-page .leaflet-popup-content-wrapper,
+html.livemap-page .leaflet-popup-tip {
+	color: var(--text);
+	background: var(--map-chrome-bg);
+}
+html.livemap-page .leaflet-popup-content {
+	font-size: 15px;
+	line-height: 1.4;
+	margin: 10px 14px;
+}
+html.livemap-page .leaflet-popup-content a { color: var(--accent); }
+
+@media screen and (max-width: 600px) {
+	.leaflet-control-attribution {
+		transform: rotate(-90deg) translateX(100%);
+		transform-origin: 100% 100%;
+	}
+}
+
+.ldot {
+	height: 15px;
+	width: 15px;
+	margin-top: 8px;
+	margin-left: -1px;
+	border-radius: 50%;
+	display: inline-block;
+}
+.ybg {
+	background-color: orange;
+}
+.gbg {
+	background-color: green;
+}
+.rbg {
+	background-color: red;
+}
+.bbg {
+	background-color: #2a6fd6;
+}
+.ldot.hollow {
+	background-color: transparent !important;
+	background-image: none !important;
+	border: 2px solid currentColor;
+	box-sizing: border-box;
+}
+.ldot.hollow.gbg { color: green; border-color: green; }
+.ldot.hollow.ybg { color: orange; border-color: orange; }
+.ldot.hollow.rbg { color: red; border-color: red; }
+.ldot.hollow.bbg { color: #2a6fd6; border-color: #2a6fd6; }
+#sonde_statbar .ldot { margin-right: 3px; }
+.last-rx-file-icon {
+	opacity: 0.75;
+	font-size: 0.95em;
+	margin-left: 2px;
+}

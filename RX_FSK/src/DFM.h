@@ -36,7 +36,7 @@ private:
 	uint32_t bits2val(const uint8_t *bits, int len);
 	int check(uint8_t code[8]);
 	int hamming(uint8_t *ham, int L, uint8_t *sym);
-	void printRaw(const char *prefix, int len, int ret, const uint8_t* data);
+	void printRaw(int ret0, const uint8_t *cfg, int ret1, const uint8_t *dat1, int ret2, const uint8_t *dat2);
 	void finddfname(uint8_t *cfg);
 	void decodeCFG(uint8_t *cfg);
 	void decodeDAT(uint8_t *dat);
@@ -55,6 +55,9 @@ private:
 	uint8_t block_conf[ 7*S];  //  7*4=28
 	uint8_t block_dat1[13*S];  // 13*4=52
 	uint8_t block_dat2[13*S];
+#undef B
+#undef S
+const int B=8;
 
 	uint8_t H[4][8] =  // extended Hamming(8,4) particy check matrix
              {{ 0, 1, 1, 1, 1, 0, 0, 0},

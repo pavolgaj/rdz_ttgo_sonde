@@ -1,7 +1,10 @@
 #include <stdio.h>
-#include <Wire.h>
+#include <Arduino.h>
 #include "pmu.h"
 #include "Sonde.h"
+#include "logger.h"
+
+#define TAG "pmu"
 
 // 0: cleared; 1: set; 2: do not check, also query state of axp via i2c on each loop
 uint8_t pmu_irq = 0;
@@ -81,36 +84,86 @@ uint8_t pmu_irq = 0;
 extern SemaphoreHandle_t axpSemaphore;
 
 /////////////////////////////////////////////////////////////////////////////////////
+///
+
+PMU::~PMU() = default;
+
+// I2C transaction timeout. Never wait forever on a stuck bus.
+#define PMU_I2C_TIMEOUT_MS 50
+#define PMU_I2C_PORT 0
+#define PMU_I2C_SPEED_HZ 400000
+
+SemaphoreHandle_t PMU::_lock = NULL;
+
+class PMULock {
+public:
+    PMULock() { if (PMU::_lock) xSemaphoreTakeRecursive(PMU::_lock, portMAX_DELAY); }
+    ~PMULock() { if (PMU::_lock) xSemaphoreGiveRecursive(PMU::_lock); }
+};
+
 /// High-level functions 
-PMU *PMU::getInstance(TwoWire &wire) {
+PMU *PMU::getInstance() {
+    // Phase 1 of the Wire -> esp-idf migration: the bus is still owned by Arduino's Wire
+    // (the display uses it). We must only join that bus, never create it ourselves:
+    // creating it here would make the later Wire.begin() fail (port already acquired),
+    // and calling i2cInit() directly would leave Wire without TX buffer.
+    if (!i2cIsInit(PMU_I2C_PORT)) {
+        LOG_E(TAG, "I2C bus %d not initialized (Wire.begin() missing?), no PMU\n", PMU_I2C_PORT);
+        return NULL;
+    }
+    i2c_master_bus_handle_t bus = (i2c_master_bus_handle_t)i2cBusHandle(PMU_I2C_PORT);
+    if (!bus) {
+        LOG_E(TAG, "No I2C bus handle for port %d, no PMU\n", PMU_I2C_PORT);
+        return NULL;
+    }
+    if (!_lock) {
+        _lock = xSemaphoreCreateRecursiveMutex();
+    }
+
+    i2c_device_config_t cfg = {};
+    cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    cfg.device_address = AXP192_SLAVE_ADDRESS;
+    cfg.scl_speed_hz = PMU_I2C_SPEED_HZ;
+    i2c_master_dev_handle_t dev = NULL;
+    esp_err_t err = i2c_master_bus_add_device(bus, &cfg, &dev);
+    if (err != ESP_OK) {
+        LOG_E(TAG, "i2c_master_bus_add_device failed: %s\n", esp_err_to_name(err));
+        return NULL;
+    }
+
     PMU *pmu = NULL;
     // Check if there is some AXP192 or AXP2101 present
-    uint8_t chipid = readRegisterWire(wire, AXP192_IC_TYPE);
+    int chipid = readRegisterDev(dev, AXP192_IC_TYPE);
     // AXP192: 0x03  AXP2101:  0x4A
     if(chipid==0x03) {
-        pmu = new AXP192PMU(wire);
+        pmu = new AXP192PMU(dev);
     }
     else if (chipid==0x4A) { 
-        pmu = new AXP2101PMU(wire);
+        pmu = new AXP2101PMU(dev);
+    }
+    if (!pmu) {
+        LOG_D(TAG, "No AXP PMU found (chip id %d)\n", chipid);
+        i2c_master_bus_rm_device(dev);
     }
     return pmu;
 }
 
-
-int PMU::readRegisterWire(TwoWire &wire, uint8_t reg) {
-    wire.beginTransmission(AXP192_SLAVE_ADDRESS);
-    wire.write(reg);
-    if (wire.endTransmission() != 0) {
+// Returns register value (0..255) or -1 on error
+int PMU::readRegisterDev(i2c_master_dev_handle_t dev, uint8_t reg) {
+    uint8_t val = 0;
+    PMULock lock;
+    esp_err_t err = i2c_master_transmit_receive(dev, &reg, 1, &val, 1, PMU_I2C_TIMEOUT_MS);
+    if (err != ESP_OK) {
         return -1;
     }
-    wire.requestFrom(AXP192_SLAVE_ADDRESS, 1U);
-    return wire.read();
+    return val;
 }
 int PMU::readRegister(uint8_t reg) {
-    return readRegisterWire(_wire, reg);
+    return readRegisterDev(_dev, reg);
 }
 uint16_t PMU::readRegisters_8_4(uint8_t regh, uint8_t regl)
 {
+    PMULock lock;
     uint8_t hi = readRegister(regh);
     uint8_t lo = readRegister(regl);
     return (hi << 4) | (lo & 0x0F);
@@ -118,16 +171,17 @@ uint16_t PMU::readRegisters_8_4(uint8_t regh, uint8_t regl)
 
 uint16_t PMU::readRegisters_8_5(uint8_t regh, uint8_t regl)
 {
+    PMULock lock;
     uint8_t hi = readRegister(regh);
     uint8_t lo = readRegister(regl);
     return (hi << 5) | (lo & 0x1F);
 }
 
 int PMU::writeRegister(uint8_t reg, uint8_t val) {
-    _wire.beginTransmission(AXP192_SLAVE_ADDRESS);
-    _wire.write(reg);
-    _wire.write(val);
-    return (_wire.endTransmission() == 0) ? 0 : -1;
+    uint8_t buf[2] = { reg, val };
+    PMULock lock;
+    esp_err_t err = i2c_master_transmit(_dev, buf, 2, PMU_I2C_TIMEOUT_MS);
+    return (err == ESP_OK) ? 0 : -1;
 }
 int PMU::getRegisterBit(uint8_t reg, uint8_t bit) {
     int val = readRegister(reg);
@@ -135,11 +189,13 @@ int PMU::getRegisterBit(uint8_t reg, uint8_t bit) {
     return (val >> bit) & 0x01;
 }
 int PMU::setRegisterBit(uint8_t reg, uint8_t bit) {
+    PMULock lock;
     int val = readRegister(reg);
     if (val == -1) { return -1; }
     return writeRegister(reg, (val | (1<<bit)));
 }
 int PMU::clearRegisterBit(uint8_t reg, uint8_t bit) {
+    PMULock lock;
     int val = readRegister(reg);
     if (val == -1) { return -1; }
     return writeRegister(reg, (val & ( ~(1<<bit))));
@@ -150,14 +206,14 @@ enum KeyPress { KP_NONE = 0, KP_SHORT, KP_DOUBLE, KP_MID, KP_LONG };
 
 int PMU::handleIRQ() { 
    if (pmu_irq) {
-      Serial.println("PMU_IRQ is set\n");
+      //Serial.println("PMU_IRQ is set\n");
    } else {
       return -1;
    }
    int keypress = -1;
    xSemaphoreTake( axpSemaphore, portMAX_DELAY );
    keypress = getIrqKeyStatus();
-   if(keypress) { Serial.printf("Keypress: %d (%s)", keypress, keypress==KP_SHORT?"short":"mid"); }
+   //if(keypress) { Serial.printf("Keypress: %d (%s)", keypress, keypress==KP_SHORT?"short":"mid"); }
    if (pmu_irq != 2) {
        pmu_irq = 0;
    }
@@ -171,7 +227,7 @@ int AXP192PMU::init() {
     // LDO2: LoRa VCC on T-BEAM, PERI_VDD on M5Core2 (LCD)
     setLDO2(3300);
     enableLDO2();
-    if(sonde.config.type == TYPE_M5_CORE2) {
+    if(sonde.config.board == BOARD_M5_CORE2) {
         // Display backlight (LCD_BL) on M5 Core2
         setDC3(3300);
         enableDC3();
@@ -339,7 +395,7 @@ float AXP192PMU::getBattChargeCurrent() {
 #define AXP192_ACIN_VOLTAGE_STEP                (1.7F)
 float AXP192PMU::getAcinVoltage() {
     float f = readRegisters_8_4(AXP192_ACIN_VOL_H8, AXP192_ACIN_VOL_L4) * AXP192_ACIN_VOLTAGE_STEP;
-    Serial.printf("Acin: %f\n", f);
+    //Serial.printf("Acin: %f\n", f);
     return f;
 }
 
@@ -351,7 +407,7 @@ float AXP192PMU::getAcinCurrent() {
 #define AXP192_VBUS_VOLTAGE_STEP                (1.7F)
 float AXP192PMU::getVbusVoltage() {
     float f= readRegisters_8_4(AXP192_VBUS_VOL_H8, AXP192_VBUS_VOL_L4) * AXP192_VBUS_VOLTAGE_STEP;
-    Serial.printf("Vbus: %f\n", f);
+    //Serial.printf("Vbus: %f\n", f);
     return f;
 }
 
@@ -379,10 +435,10 @@ float AXP192PMU::getTemperature() {
 #define AXP2101_LDO_ONOFF_CTRL1                  (0x91)
 
 // Not the right name....
-#define AXP2101_LDO_VOL0_CTRL                    (0x82)
-
-#define AXP2101_LDO_VOL1_CTRL                    (0x93)
-#define AXP2101_LDO_VOL2_CTRL                    (0x94)
+#define AXP2101_LDO_VOL0_CTRL                    (0x82) // ALDO1
+#define AXP2101_LDO_VOL1_CTRL                    (0x93) // ADLO2
+#define AXP2101_LDO_VOL2_CTRL                    (0x94) // ALDO3
+#define AXP2101_LDO_VOL3_CTRL   0x95   // ALDO4
 
 #define AXP2101_ADC_CHANNEL_CTRL		 (0x30)
 #define AXP2101_PMU_ADC0			 (0x34)
@@ -418,49 +474,87 @@ float AXP192PMU::getTemperature() {
 
 // return 0: ok, -1: error
 int AXP2101PMU::init() {
-    // Initialize AXP2101, for T-BEAM v1.2
+    // Initialize AXP2101, for T-BEAM v1.2 or M5Stack Core2 v1.1
+    const bool is_core2 = (sonde.config.board == BOARD_M5_CORE2);
 
     // Hard-coded for now, disable DC2/3/4/5 ALDO1,4 BLDO1/2 DLDO1/2
     int val = readRegister(AXP2101_DC_ONOFF_DVM_CTRL);
-    writeRegister(AXP2101_DC_ONOFF_DVM_CTRL, val & (~0x1E));  // clear Bit 1,2,3,4 (DC2/3/4/5)   
+    if (val == -1) return -1;
+    writeRegister(AXP2101_DC_ONOFF_DVM_CTRL, val & (~0x1E));  // clear bit 1,2,3,4 (DC2/3/4/5)
 
-    // clear bit 0 (aldo1), 3 (aldo4), 4,5(bldo1/2), 7 (dldo1)
     val = readRegister(AXP2101_LDO_ONOFF_CTRL0);
-    writeRegister(AXP2101_LDO_ONOFF_CTRL0, val & (~0xB9));
+    if (val == -1) return -1;
+    if (is_core2) {
+        // Core2 v1.1:
+        // keep ALDO4 available, since it powers TF/TP/LCD
+        // clear bit 0 (ALDO1), 4,5 (BLDO1/2), 7 (DLDO1)
+        writeRegister(AXP2101_LDO_ONOFF_CTRL0, val & (~0xB1));
+    } else {
+        // T-Beam v1.2 original behavior:
+        // clear bit 0 (ALDO1), 3 (ALDO4), 4,5 (BLDO1/2), 7 (DLDO1)
+        writeRegister(AXP2101_LDO_ONOFF_CTRL0, val & (~0xB9));
+    }
 
     // clear bit 0 (dldo2)
     val = readRegister(AXP2101_LDO_ONOFF_CTRL1);
+    if (val == -1) return -1;
     writeRegister(AXP2101_LDO_ONOFF_CTRL1, val & (~0x01));
 
     // Set PowerVDD to 3100mV (GNSS RTC) -- reg 6A [MS412FE data sheet: charge volt 2.8-3.3; standard value 3.1]
-    val =  readRegister(AXP2101_BTN_BAT_CHG_VOL_SET);
+    val = readRegister(AXP2101_BTN_BAT_CHG_VOL_SET);
     if (val == -1) return -1;
-    val  &= 0xF8;
+    val &= 0xF8;
     val |= (3100 - AXP2101_BTN_VOL_MIN) / AXP2101_BTN_VOL_STEPS;
     writeRegister(AXP2101_BTN_BAT_CHG_VOL_SET, val);
 
     setRegisterBit(AXP2101_CHARGE_GAUGE_WDT_CTRL, 2);
 
     // ESP32 VDD 3300mV
-    // No need to set, automatically open , Don't close it
+    // No need to set, automatically open, don't close it
     val = readRegister(AXP2101_LDO_VOL0_CTRL);
-    Serial.printf("VDD: %x\n", val);
+    LOG_D(TAG, "VDD: %x", val);
 
-    // LoRa VDD 3300mV on ALDO2
-    val =  readRegister(AXP2101_LDO_VOL1_CTRL);
-    if (val == -1) return -1;
-    val &= 0xE0;
-    val |= (3300 - AXP2101_ALDO_VOL_MIN) / AXP2101_ALDO_VOL_STEPS;
-    writeRegister(AXP2101_LDO_VOL1_CTRL, val);
-    setRegisterBit(AXP2101_LDO_ONOFF_CTRL0, 1);
+    if (is_core2) {
+        // Core2 v1.1:
+        // ALDO4 = TF / TP / LCD power, set to 3.3V and enable
+        val = readRegister(AXP2101_LDO_VOL3_CTRL);
+        if (val == -1) return -1;
+        val &= 0xE0;
+        val |= (3300 - AXP2101_ALDO_VOL_MIN) / AXP2101_ALDO_VOL_STEPS;
+        writeRegister(AXP2101_LDO_VOL3_CTRL, val);
+        setRegisterBit(AXP2101_LDO_ONOFF_CTRL0, 3);
 
-    // GNSS VDD 3300mV on ALDO3
-    val =  readRegister(AXP2101_LDO_VOL2_CTRL);
-    if (val == -1) return -1;
-    val &= 0xE0;
-    val |= (3300 - AXP2101_ALDO_VOL_MIN) / AXP2101_ALDO_VOL_STEPS;
-    writeRegister(AXP2101_LDO_VOL2_CTRL, val);
-    setRegisterBit(AXP2101_LDO_ONOFF_CTRL0, 2);
+        // ALDO2 = LCD + TOUCH reset, also 3.3V
+        val = readRegister(AXP2101_LDO_VOL1_CTRL);
+        if (val == -1) return -1;
+        val &= 0xE0;
+        val |= (3300 - AXP2101_ALDO_VOL_MIN) / AXP2101_ALDO_VOL_STEPS;
+        writeRegister(AXP2101_LDO_VOL1_CTRL, val);
+
+        // enable ALDO2
+        setRegisterBit(AXP2101_LDO_ONOFF_CTRL0, 1);
+
+        // IRQ pin not connected on Core2, same idea as your AXP192 code
+        pmu_irq = 2;
+    } else {
+        // T-Beam v1.2 original behavior
+
+        // LoRa VDD 3300mV on ALDO2
+        val = readRegister(AXP2101_LDO_VOL1_CTRL);
+        if (val == -1) return -1;
+        val &= 0xE0;
+        val |= (3300 - AXP2101_ALDO_VOL_MIN) / AXP2101_ALDO_VOL_STEPS;
+        writeRegister(AXP2101_LDO_VOL1_CTRL, val);
+        setRegisterBit(AXP2101_LDO_ONOFF_CTRL0, 1);
+
+        // GNSS VDD 3300mV on ALDO3
+        val = readRegister(AXP2101_LDO_VOL2_CTRL);
+        if (val == -1) return -1;
+        val &= 0xE0;
+        val |= (3300 - AXP2101_ALDO_VOL_MIN) / AXP2101_ALDO_VOL_STEPS;
+        writeRegister(AXP2101_LDO_VOL2_CTRL, val);
+        setRegisterBit(AXP2101_LDO_ONOFF_CTRL0, 2);
+    }
 
     if (pmu_irq != 2) {
         pinMode(PMU_IRQ, INPUT_PULLUP);
@@ -480,33 +574,12 @@ int AXP2101PMU::init() {
     val &= 0xE0;
     writeRegister(AXP2101_ICC_CFG, val | AXP2101_CHG_CUR_500MA);
 
-#if 0
-    // Set cut-off voltage to 4.2V (register 0x63)
-    // This is the default value, so setting it should not be needed.
-    val = readRegister(AXP2101_CHG_V_CFG);
-    if (val == -1) return -1;
-    val &= 0xFC;
-    writeRegister(AXP2101_CHG_V_CFG, val | AXP2101_CHG_VOL_4V2);
-#endif
-
-    // Disable TS measurement, enable vsys, vbus, vbat measurement
     // Disable TS is important for T-Beam 1.2 (no TS thermistor), otherwise it will not charge.
+    // Enable vsys, vbus, vbat measurement
     writeRegister(AXP2101_ADC_CHANNEL_CTRL, 0x0d);
 
     // Clear all IRQ
     getIrqKeyStatus();
-
-    // precharge current (reg 0x61): default value (0101b) should be fine
-    // Termination current (125mA default value) should be fine as well
-#if 0
-    // Just some debug code
-    Serial.println("All good \n");
-
-    for(int i=0; i<0x80; i++) {
-        val = readRegister(i);
-        Serial.printf("Reg %x: %x (%d)\n", i, val, val);
-    }
-#endif
 
     return 0;
 }
@@ -568,7 +641,7 @@ float AXP2101PMU::getAcinCurrent() { return -1; }
 float AXP2101PMU::getVbusVoltage() { 
 	int hi = readRegister(AXP2101_PMU_ADC2) & 0x3F;
 	int lo = readRegister(AXP2101_PMU_ADC2+1);
-	Serial.printf("vbus: %d %d\n", hi, lo);
+	//Serial.printf("vbus: %d %d\n", hi, lo);
 	float vbus = (float)((hi<<8) | lo );
 	if(vbus>7000) return -1;
 	return vbus;

@@ -8,13 +8,15 @@
 
 #include <Arduino.h>
 #include "conn-mqtt.h"
-#include <WiFi.h>
 #include <AsyncMqttClient.h>
 #include <ESPmDNS.h>
 #include <time.h>
 #include "json.h"
 #include "pmu.h"
 #include "posinfo.h"
+#include "netmgr.h"
+#include <lwip/netdb.h>
+#include <arpa/inet.h>
 
 extern PMU *pmu;
 extern struct StationPos gpsPos;
@@ -34,7 +36,6 @@ extern const char *version_id;
 
 TimerHandle_t mqttReconnectTimer;
 
-extern t_wifi_state wifi_state;
 char time_str[32];
 
 /* Global initalization (on TTGO startup) */
@@ -43,13 +44,10 @@ void MQTT::init() {
 
 // Internal helper function for netsetup
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
-  LOG_D(TAG, "mqttCallback: rx on topic [%s]", topic);
-  for (int i=0;i<length;i++) {
-    Serial.print((char)payload[i]);
-  }
-  Serial.println();
+  // payload is not null-terminated, so print with explicit length
+  LOG_D(TAG, "mqttCallback: rx on topic [%s]: %.*s", topic, (int)length, (const char *)payload);
 }
-
+char lwt[128];
 /* Network initialization (as soon as network becomes available) */
 void MQTT::netsetup() {
     if (0 == sonde.config.mqtt.active)
@@ -59,7 +57,14 @@ void MQTT::netsetup() {
 
     if (sonde.config.mqtt.report_interval <1000)
         sonde.config.mqtt.report_interval = 60000;
-    WiFi.hostByName(sonde.config.mqtt.host, this->ip);
+    {
+      struct hostent *he = gethostbyname(sonde.config.mqtt.host);
+      if (he && he->h_addr_list && he->h_addr_list[0]) {
+        this->ip = IPAddress((const uint8_t *)he->h_addr_list[0]);
+      } else {
+        this->ip = IPAddress((uint32_t)0);
+      }
+    }
 
     mqttClient.setServer(ip, sonde.config.mqtt.port);
     snprintf(clientID, 20, "%s%04d", sonde.config.mqtt.id, (int)random(0, 1000));
@@ -70,8 +75,8 @@ void MQTT::netsetup() {
         mqttClient.setCredentials(sonde.config.mqtt.username, sonde.config.mqtt.password);
     }
 
-    char lwt[128];
     snprintf(lwt, sizeof(lwt), "%sstatus", sonde.config.mqtt.prefix);
+    LOG_D(TAG, "will toptic: %s\n", lwt);
     mqttClient.setWill(lwt, MQTT_QOS, MQTT_RETAIN_TRUE, "lost connection");
 
     MQTT::connectToMqtt();
@@ -121,7 +126,7 @@ void MQTT::publishLwt(const char *message) {
 int MQTT::connectToMqtt() {
   if(mqttClient.connected())
     return 1;
-  if(wifi_state != WIFI_CONNECTED)
+  if(netmgr.status() != NetStatus::Uplink)
     return 0;
   if(0 == sonde.config.mqtt.active)
     return 0;
@@ -153,23 +158,33 @@ void MQTT::publishUptime()
         return;
 
     char payload[256];
+    size_t n = 0;
+    int w;
 
     timeFormat();
 
     // maybe TODO: Use dynamic position if GPS is available?
     // rxlat, rxlon only if not empty
-    snprintf(payload, 256,
+    w = snprintf(payload, sizeof(payload),
         "{\"uptime\": %.1f, \"user\": \"%s\", \"time\": \"%s\",",
-        millis() / 1000.0, sonde.config.mqtt.username, time_str );
+        millis() / 1000.0, sonde.config.mqtt.username, time_str);
+    if (w < 0 || (size_t)w >= sizeof(payload))
+        return;
+    n = (size_t)w;
 
     if (!isnan(sonde.config.rxlat) && !isnan(sonde.config.rxlon)) {
-        snprintf(payload, 256,
-            "%s \"rxlat\": %.5f, \"rxlon\": %.5f,",
-            payload, sonde.config.rxlat, sonde.config.rxlon);
+        w = snprintf(payload + n, sizeof(payload) - n,
+            " \"rxlat\": %.5f, \"rxlon\": %.5f,",
+            sonde.config.rxlat, sonde.config.rxlon);
+        if (w < 0 || (size_t)w >= sizeof(payload) - n)
+            return;
+        n += (size_t)w;
     }
-    snprintf(payload, 256,
-        "%s \"SW\": \"%s\", \"VER\": \"%s\"}",
-        payload, version_name, version_id);
+    w = snprintf(payload + n, sizeof(payload) - n,
+        " \"SW\": \"%s\", \"VER\": \"%s\"}",
+        version_name, version_id);
+    if (w < 0 || (size_t)w >= sizeof(payload) - n)
+        return;
     LOG_D(TAG, "publishUptime: sending %s\n", payload);
     char topic[128];
     snprintf(topic, 128, "%s%s", sonde.config.mqtt.prefix, "uptime");
@@ -186,7 +201,7 @@ void MQTT::publishPmuInfo()
     if(!pmu) {
         float batt = getBattNoPMU();
         if(batt<0) return;
-        snprintf(payload, sizeof(payload), "{\"V_Batt\": %.3f}", batt);
+        snprintf(payload, sizeof(payload), "{\"V_Batt\": %.3f, \"user\": \"%s\"}", batt, sonde.config.mqtt.username);
     } else {
 	float i_batt = 0;
 	float i_d = pmu->getBattDischargeCurrent();
@@ -198,10 +213,10 @@ void MQTT::publishPmuInfo()
 	  i_batt = -i_d;
 
 	snprintf(payload, sizeof(payload),
-	    "{\"I_Batt\": %.1f, \"V_Batt\": %.3f, \"I_Vbus\": %.1f, \"V_Vbus\": %.3f, \"T_sys\": %.1f}",
+	    "{\"I_Batt\": %.1f, \"V_Batt\": %.3f, \"I_Vbus\": %.1f, \"V_Vbus\": %.3f, \"T_sys\": %.1f , \"user\": \"%s\"}",
 	    i_batt, pmu->getBattVoltage() / 1000.,
 	pmu->getVbusCurrent(), pmu->getVbusVoltage() / 1000.,
-	pmu->getTemperature());
+	pmu->getTemperature(), sonde.config.mqtt.username);
     }
     LOG_D(TAG, "publishPmuInfo: sending %s\n", payload);
 
@@ -220,10 +235,11 @@ void MQTT::publishGps()
     snprintf(payload, sizeof(payload),
              "{\"valid\": %1d, \"systime\": \"%s\", \"gpstime\": \"%s\", "
              "\"lat\": %f, \"lon\": %f, \"alt\": %d, "
-             "\"course\":%d, \"speed\":%.1f, \"sat\": %d}",
+             "\"course\":%d, \"speed\":%.1f, \"sat\": %d, \"user\": \"%s\"}",
              gpsPos.valid, time_str, gpsPos.time,
              gpsPos.lat, gpsPos.lon, gpsPos.alt,
-             gpsPos.course, gpsPos.speed, gpsPos.sat
+             gpsPos.course, gpsPos.speed, gpsPos.sat,
+             sonde.config.mqtt.username
         );
     LOG_D(TAG, "publishGps: sending %s\n", payload);
 
@@ -299,8 +315,10 @@ void MQTT::publishPacket(SondeInfo *si)
     if(n<0) {
 	// ERROR
         LOG_E(TAG, "publishPacket: sonde2json failed, string too long");
+        return;
     }
-    strcat(payload, "}");   // terminate payload string
+    int len = strlen(payload);
+    snprintf(payload + len, 1023 - len, ",\"user\":\"%s\"}", sonde.config.mqtt.username);
 
     char topic[128];
     snprintf(topic, 128, "%s%s", sonde.config.mqtt.prefix, "packet");
